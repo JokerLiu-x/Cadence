@@ -4,6 +4,7 @@ import type { CadenceUsageSnapshot } from '@open-design/contracts';
 import { useI18n } from '../i18n';
 import { Icon } from './Icon';
 import styles from './CadenceUsage.module.css';
+import { CadenceCustomerAccount } from './CadenceCustomerAccount';
 
 const en = {
   account: 'Cadence account', active: 'Preview account', inactive: 'Account not connected',
@@ -203,6 +204,8 @@ export function CadenceUsage({ variant = 'account', projectId }: {
   const bars = usage ? activityBars(usage, range) : [];
   const maxBar = Math.max(1, ...bars.map((bar) => bar.tokens));
   const state = status === 'inactive' ? t.inactive : status === 'error' ? t.error : t.loading;
+  const retail = usage?.billing === 'retail';
+  const costLabel = retail ? (locale.startsWith('zh') ? '已计费金额' : 'Billed amount') : t.cost;
   const avatar = <span className={styles.avatar} aria-hidden>C</span>;
 
   return (
@@ -225,7 +228,7 @@ export function CadenceUsage({ variant = 'account', projectId }: {
       </button>
       {menu ? createPortal(
         <div ref={popover} className={styles.popover} style={menu} role="dialog" aria-label={t.account}>
-          <header>{avatar}<div><strong>{t.account}</strong><small>{usage ? t.active : state}</small></div></header>
+          <header>{avatar}<div><strong>{t.account}</strong><small>{usage ? (retail ? t.account : t.active) : state}</small></div></header>
           {usage ? <dl>
             <div><dt>{t.remaining}</dt><dd>{walletAmount(usage.balanceMicros)}</dd></div>
             <div><dt>{t.budget}</dt><dd>{yuan(usage.budgetMicros)}</dd></div>
@@ -249,11 +252,12 @@ export function CadenceUsage({ variant = 'account', projectId }: {
               {status === 'error' ? <button type="button" onClick={() => setRefresh((value) => value + 1)}>{t.retry}</button> : null}
             </div>
           ) : null}
-          {usage ? (
-            <div className={styles.scroll}>
+          <div className={styles.scroll}>
+            <CadenceCustomerAccount zh={locale.startsWith('zh')} onChanged={() => setRefresh((value) => value + 1)} />
+            {usage ? <>
               <dl className={styles.overview}>
                 <div><dt>{t.remaining}</dt><dd>{walletAmount(usage.balanceMicros)}</dd></div>
-                <div><dt>{t.cost}</dt><dd>{yuan(usage.totals.costMicros)}</dd></div>
+                <div><dt>{costLabel}</dt><dd>{yuan(usage.totals.costMicros)}</dd></div>
                 <div><dt>{t.total}</dt><dd>{number.format(totalTokens(usage.totals))}</dd></div>
               </dl>
               <form className={styles.budget} onSubmit={saveBudget}>
@@ -302,7 +306,7 @@ export function CadenceUsage({ variant = 'account', projectId }: {
                 {matchingTasks?.length ? (
                   <div className={styles.tableWrap}>
                     <table>
-                      <thead><tr><th>{t.project}</th><th>{t.hit}</th><th>{t.miss}</th><th>{t.out}</th><th>{t.cost}</th></tr></thead>
+                      <thead><tr><th>{t.project}</th><th>{t.hit}</th><th>{t.miss}</th><th>{t.out}</th><th>{costLabel}</th></tr></thead>
                       <tbody>{matchingTasks.map((task) => (
                         <tr key={task.id}>
                           <td><strong>{task.projectName || t.unnamed}</strong><small>{time.format(new Date(task.startedAt))}</small>
@@ -320,10 +324,10 @@ export function CadenceUsage({ variant = 'account', projectId }: {
                     </table>
                   </div>
                 ) : <p className={styles.empty}>{t.empty}</p>}
-                <p className={styles.caption}>{t.priceNote}</p>
+                {!retail ? <p className={styles.caption}>{t.priceNote}</p> : null}
               </section>
-            </div>
-          ) : null}
+            </> : null}
+          </div>
         </dialog>, document.body,
       ) : null}
     </>

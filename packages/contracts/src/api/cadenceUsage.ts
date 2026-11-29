@@ -19,6 +19,7 @@ export interface CadenceTaskUsage extends CadenceTokenUsage {
 }
 
 export interface CadenceUsageSnapshot {
+  billing?: 'supplier' | 'retail';
   balanceMicros: number;
   budgetMicros: number;
   minBudgetMicros: number;

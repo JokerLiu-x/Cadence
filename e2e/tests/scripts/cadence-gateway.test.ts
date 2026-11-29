@@ -79,6 +79,9 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
     CADENCE_UPSTREAM_MODEL: 'test',
     CADENCE_UPSTREAM_KEY: 'test',
     CADENCE_MAX_OUTPUT_TOKENS: '12288',
+    CADENCE_CUSTOMERS_ENABLED: '1',
+    CADENCE_CHECKOUT_URL: 'https://wzyp.cn/shop/UCJQ5VM0',
+    CADENCE_RETAIL_RATE_BPS: '15000',
   };
   const admin = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [script, ...args], { env: childEnv, encoding: 'utf8' }));
   const account = admin('issue');
@@ -134,10 +137,17 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
     assert.equal((await api('/usage', adminToken)).status, 401);
     assert.equal((await report('?days=400')).status, 400);
     assert.equal((await report('?kind=free-text')).status, 400);
+    assert.equal((await report('?status=free-text')).status, 400);
     const page = await fetch(base + '/admin');
     assert.equal(page.status, 200);
     assert.match(await page.text(), /Cadence 运营后台/);
-    assert.match(page.headers.get('Content-Security-Policy') ?? '', /frame-ancestors 'none'/);
+    const contentPolicy = page.headers.get('Content-Security-Policy') ?? '';
+    assert.match(contentPolicy, /frame-ancestors 'none'/);
+    assert.match(contentPolicy, /img-src 'self'/);
+    const artwork = await fetch(base + '/admin/arcade-v1.jpg');
+    assert.equal(artwork.status, 200);
+    assert.equal(artwork.headers.get('Content-Type'), 'image/jpeg');
+    assert.deepEqual([...new Uint8Array(await artwork.arrayBuffer()).slice(0, 3)], [0xff, 0xd8, 0xff]);
     const scriptResponse = await fetch(base + '/admin/app.js');
     assert.equal(scriptResponse.status, 200);
     const scriptBody = await scriptResponse.text();
@@ -242,6 +252,24 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
     assert.equal(serialized.includes('project-one'), false);
     assert.equal(serialized.includes(account.token), false);
     assert.equal(serialized.includes(adminToken), false);
+
+    const completed = await report('?status=succeeded&account=' + account.account);
+    assert.equal(completed.status, 200);
+    const completedReport = await completed.json() as {
+      taskCount: number; taskStatus: string; totals: { tasks: number; costMicros: number }; tasks: Array<{ id: string }>;
+    };
+    assert.equal(completedReport.taskCount, 1);
+    assert.equal(completedReport.taskStatus, 'succeeded');
+    assert.equal(completedReport.totals.tasks, 3);
+    assert.equal(completedReport.totals.costMicros, final.totals.costMicros);
+    assert.deepEqual(completedReport.tasks.map((row) => row.id), ['task-one']);
+
+    const nextCompletedPage = await report('?status=succeeded&page=2&account=' + account.account);
+    assert.equal(nextCompletedPage.status, 200);
+    const pageTwo = await nextCompletedPage.json() as { taskCount: number; tasks: unknown[] };
+    assert.equal(pageTwo.taskCount, 1);
+    assert.deepEqual(pageTwo.tasks, []);
+
     const legacyResponse = await report('?kind=unknown');
     assert.equal(legacyResponse.status, 200);
     const legacy = await legacyResponse.json() as {
@@ -254,6 +282,73 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
     assert.equal(legacy.totals.costMicros, 50);
     assert.equal(legacy.tasks[0]?.status, 'legacy');
     assert.equal(legacy.tasks[0]?.models, null);
+
+    const passphrase = 'Test-account-only-2026';
+    const register = (username: string) => api('/customer/register', '', { username, password: passphrase });
+    const login = (username: string) => api('/customer/login', '', { username, password: passphrase });
+    const registration = await register('customer-one');
+    assert.equal(registration.status, 201);
+    const customer = await registration.json();
+    assert.equal(customer.username, 'customer-one');
+    assert.equal(customer.balanceMicros, 0);
+    assert.equal(customer.checkoutUrl, childEnv.CADENCE_CHECKOUT_URL);
+    assert.equal((await register('CUSTOMER-ONE')).status, 409);
+    const other = await (await register('customer-two')).json();
+    const session = await (await login('customer-one')).json();
+    assert.notEqual(session.token, customer.token);
+    assert.equal(session.account, customer.account);
+    assert.equal((await api('/customer/profile', account.token)).status, 401);
+    assert.equal((await api('/admin/api/customers', customer.token)).status, 401);
+
+    const [card] = execFileSync(process.execPath, [script, 'mint-vouchers', '100', '1'], {
+      env: childEnv, encoding: 'utf8',
+    }).trim().split(/\s+/);
+    assert.ok(card);
+    assert.match(card, /^CAD-[A-Za-z0-9_-]{24}$/);
+    assert.equal((await api('/customer/redeem', customer.token, { code: 'invalid' })).status, 400);
+
+    const results = await Promise.all([
+      api('/customer/redeem', customer.token, { code: card }),
+      api('/customer/redeem', session.token, { code: card }),
+    ]);
+    assert.deepEqual(results.map(({ status }) => status), [200, 200]);
+    const redemptions = await Promise.all(results.map((response) => response.json()));
+    assert.equal(redemptions.filter(({ credited }) => credited).length, 1);
+    assert.equal(redemptions[0].order.id, redemptions[1].order.id);
+    assert.equal(redemptions[0].profile.balanceMicros, 1_000_000);
+    assert.equal(redemptions[0].profile.orders.length, 1);
+    assert.equal((await api('/customer/redeem', other.token, { code: card })).status, 400);
+    assert.equal((await (await api('/customer/profile', other.token)).json()).balanceMicros, 0);
+
+    const customerGrant = await task('retail-task', customer.token);
+    assert.equal((await model(customerGrant)).status, 200);
+    const retail = await snapshot(customer.token);
+    const wholesaleReport = await (await report('?account=' + customer.account)).json();
+    const supplierCost = wholesaleReport.totals.costMicros;
+    assert.ok(supplierCost > 0);
+    assert.equal(wholesaleReport.tasks[0].customerChargeMicros, retail.totals.costMicros);
+    assert.equal(retail.billing, 'retail');
+    assert.equal(retail.totals.costMicros, Math.ceil(supplierCost * 1.5));
+    assert.equal(retail.balanceMicros, 1_000_000 - retail.totals.costMicros);
+    assert.equal((await snapshot()).balanceMicros, final.balanceMicros);
+    assert.equal((await api('/tasks/close', customer.token, { id: 'retail-task', grant: customerGrant, outcome: 'succeeded' })).status, 200);
+    assert.equal((await api('/customer/logout', session.token, {})).status, 200);
+    assert.equal((await api('/customer/profile', session.token)).status, 401);
+
+    const customersReport = await api('/admin/api/customers', adminToken);
+    assert.equal(customersReport.status, 200);
+    const customersJson = await customersReport.text();
+    const customerStats = JSON.parse(customersJson);
+    assert.equal(customerStats.totals.users, 2);
+    assert.equal(customerStats.totals.creditedOrders, 1);
+    assert.equal(customerStats.totals.creditedFen, 100);
+    assert.equal(customerStats.totals.retailUsageMicros, retail.totals.costMicros);
+    assert.equal(customerStats.orders[0].username, customer.username);
+    assert.equal(customerStats.orders[0].channel, 'shop-code');
+    assert.equal(customerStats.orders[0].id, redemptions[0].order.id);
+    for (const secret of [card, passphrase, customer.token, adminToken]) {
+      assert.equal(customersJson.includes(secret), false);
+    }
   } finally {
     const closed = once(gateway, 'close');
     gateway.kill();

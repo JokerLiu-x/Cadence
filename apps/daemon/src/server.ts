@@ -881,6 +881,7 @@ import { registerAutomationRoutes } from './routes/automation.js';
 import { registerAttributionRoutes } from './routes/attribution.js';
 import { registerDaemonRoutes } from './routes/daemon.js';
 import { registerCadenceUsageRoutes } from './routes/cadence-usage.js';
+import { registerCadenceCustomerRoutes } from './routes/cadence-customer.js';
 import { registerGenuiRoutes } from './routes/genui.js';
 import { registerDesignSystemRoutes } from './routes/design-systems.js';
 import { registerHostToolsRoutes } from './routes/host-tools.js';
@@ -8873,6 +8874,7 @@ export async function startServer({
     sandboxRuntime: SANDBOX_RUNTIME,
     env: process.env,
   });
+  registerCadenceCustomerRoutes(app, { http: httpDeps });
   registerCadenceUsageRoutes(app, {
     http: httpDeps,
     projectName: (id) => getProject(db, id)?.name,

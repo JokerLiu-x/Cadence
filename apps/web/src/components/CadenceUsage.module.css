@@ -113,6 +113,21 @@
 }
 
 .scroll { overflow: auto; padding: 18px 23px 21px; }
+.scroll:empty { display: none; }
+.customer { padding: 14px; margin-bottom: 14px; border: 1px solid var(--border-soft); border-radius: 12px; }
+.customer > p { margin: 6px 0; color: var(--text-muted); }
+.customerForm { display: grid; gap: 10px; max-width: 390px; margin-top: 10px; }
+.customerForm > label { display: grid; gap: 4px; }
+.customerForm .segment { justify-self: start; }
+.customerRow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 9px; }
+.customerRow input { flex: 1; min-width: 160px; }
+.checkout { margin-top: 12px; }
+.checkout a { display: inline-flex; align-items: center; text-decoration: none; }
+.checkout p { margin-top: 7px; }
+.customerForm input, .customerRow input { min-height: 34px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text-strong); }
+.secondaryButton { padding: 4px 7px; border: 1px solid var(--border-soft); border-radius: 6px; background: transparent; color: var(--text-strong); }
+.customerOrders { display: grid; gap: 5px; margin-top: 10px; }
+.customerOrders > div { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; padding-top: 5px; border-top: 1px solid var(--border-soft); }
 .overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0 0 14px; }
 .overview div { padding: 13px 15px; background: var(--bg-panel); border: 1px solid var(--border-soft); border-radius: 12px; }
 .overview div:first-child { background: color-mix(in srgb, #ae7cbd 13%, var(--bg)); }

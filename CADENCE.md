@@ -10,9 +10,9 @@ Cadence 基于 OpenDesign 工作台，默认使用本机 Pi 1.6.1。安装 Node.
 
 ## Cadence 模型服务
 
-Cadence 启动器启用托管模式。工作台固定使用本地 Pi 和 `cadence/design`。生成需要 Cadence 网关和账号令牌，其他模型及第三方 API 配置入口关闭。未激活时可浏览项目和社区。
+Cadence 启动器启用托管模式。工作台固定使用本地 Pi 和 `cadence/design`。生成需要登录 Cadence 账户或使用预览令牌，其他模型及第三方 API 配置入口关闭。未激活时可浏览项目和社区。
 
-运营方通过 `CADENCE_GATEWAY_URL` 指定 HTTPS API 根地址，须以 `/v1` 结尾。开发联调也可使用本机 HTTP。环境变量 `CADENCE_GATEWAY_TOKEN` 存放用户的 Cadence 令牌。模型供应商密钥只配置在服务器。当前用启动环境变量配置预览版。
+运营方通过 `CADENCE_GATEWAY_URL` 指定 HTTPS API 根地址，须以 `/v1` 结尾。开发联调也可使用本机 HTTP。`CADENCE_GATEWAY_TOKEN` 仅用于供应商成本预览。实际客户通过桌面左下角头像菜单登录，客户端当前在进程内保存会话，重启后需重新登录。模型供应商密钥只配置在服务器。当前用启动环境变量配置预览版。
 
 服务入口为 `node scripts/cadence-gateway.ts serve`，需要 Node.js 24。设置服务端变量：
 
@@ -24,7 +24,15 @@ Cadence 启动器启用托管模式。工作台固定使用本地 Pi 和 `cadenc
 
 `node scripts/cadence-gateway.ts issue` 生成账户 ID 和一次性显示的客户端令牌。`node scripts/cadence-gateway.ts open-wallet <账户ID> <人民币金额>` 一次性设置账户期初金额，`node scripts/cadence-gateway.ts fund <账户ID> <人民币金额>` 为账户手动入账。网关在模型请求前预留人民币金额，收到用量时按量结算，上游明确拒绝时释放预留金额。桌面 daemon 通过 `POST /tasks` 为本次运行注册短期令牌，Pi 用该令牌调用模型。`GET /usage` 返回账户人民币可用余额和用量。用户可以在「用量与余额」调整新任务的预算，默认 ¥0.50。模型成本按 DeepSeek Flash 回传用量及普通工作日费率估算。供应商扣费以其账单为准。
 
-这版使用手动入账，适合联调。真实收款需选定支付商户、定价和支付回调。遇到服务中断，SQLite 账本保留预扣记录，运营方可按供应商记录核对。浏览、手动编辑和导出可使用本地工作台。
+遇到服务中断，SQLite 账本保留预扣记录，运营方可按供应商记录核对。浏览、手动编辑和导出可使用本地工作台。
+
+## 客户账号与链动小铺充值
+
+- 客户网关设置 `CADENCE_CUSTOMERS_ENABLED=1`，桌面启动时只配置 `CADENCE_GATEWAY_URL`。在「用量与余额」注册或登录后，可以购买与兑换充值码。
+- 设置 `CADENCE_CHECKOUT_URL=https://wzyp.cn/shop/UCJQ5VM0` 并启用客户定价后，桌面显示店铺跳转。付款和发货在小铺完成，用户回 Cadence 粘贴兑换码时入账。
+- 在使用同一份客户账本的服务端运行 `node scripts/cadence-gateway.ts mint-vouchers <面额分> <数量>`。输出每行一个兑换码，保存至安全位置，再导入小铺对应的自动发货商品。每张码只能入账一次。按商品实际面额生成，分批导入。
+- 后台「用户与充值」按账户查看注册时间、充值入账、客户余额和付费生成扣费。店铺实付金额、售出待兑换和退款状态在小铺后台核对。
+- 客户售价由 `CADENCE_RETAIL_RATE_BPS` 单独启用，取值为高于 10000 且不超过 100000 的整数。它以基点表示供应商估算成本的零售倍数；未设置时关闭客户付费生成。预览供应商钱包和客户充值各用独立账本余额。
 
 ## 运营后台
 

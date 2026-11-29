@@ -25,9 +25,23 @@ export function cadenceManaged(): boolean {
   return process.env.CADENCE_MANAGED_MODE === '1';
 }
 
-export function cadenceServiceEndpoint(): string | null {
+let customerSession: string | undefined;
+
+export function cadenceCustomerEnabled(): boolean {
+  return Boolean(cadenceGatewayEndpoint()) && !process.env.CADENCE_GATEWAY_TOKEN?.trim();
+}
+
+export function setCadenceCustomerSession(token: string | undefined): void {
+  customerSession = token;
+}
+
+function cadenceAccountToken() {
+  return process.env.CADENCE_GATEWAY_TOKEN?.trim() || customerSession;
+}
+
+function cadenceGatewayEndpoint(): string | null {
   const raw = process.env.CADENCE_GATEWAY_URL?.trim();
-  if (!raw || !process.env.CADENCE_GATEWAY_TOKEN?.trim()) return null;
+  if (!raw) return null;
   const url = URL.parse(raw);
   if (!url || url.username || url.password || url.search || url.hash) return null;
   const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
@@ -35,14 +49,18 @@ export function cadenceServiceEndpoint(): string | null {
   return url.href.replace(/\/+$/, '').endsWith('/v1') ? url.href.replace(/\/+$/, '') : null;
 }
 
-export function cadenceGatewayRequest(path: string, body?: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
-  const endpoint = cadenceServiceEndpoint();
+export function cadenceServiceEndpoint(): string | null {
+  return cadenceAccountToken() ? cadenceGatewayEndpoint() : null;
+}
+
+function fetchCadence(path: string, body: Record<string, unknown> | undefined, token: string | undefined, signal?: AbortSignal) {
+  const endpoint = cadenceGatewayEndpoint();
   if (!endpoint) throw new Error(CADENCE_INACTIVE_MESSAGE);
   return fetch(endpoint.slice(0, -3) + path, {
     method: body ? 'POST' : 'GET',
     redirect: 'error',
     headers: {
-      Authorization: 'Bearer ' + process.env.CADENCE_GATEWAY_TOKEN?.trim(),
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -50,9 +68,21 @@ export function cadenceGatewayRequest(path: string, body?: Record<string, unknow
   });
 }
 
+export function cadenceCustomerRequest(path: string, body?: Record<string, unknown>): Promise<Response> {
+  return fetchCadence('/customer/' + path, body, customerSession);
+}
+
+export function cadenceGatewayRequest(path: string, body?: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
+  const token = cadenceAccountToken();
+  if (!token) throw new Error(CADENCE_INACTIVE_MESSAGE);
+  return fetchCadence(path, body, token, signal);
+}
+
 export async function createCadenceRunGrant(id: string, projectId?: string | null, kind?: string) {
   const grant = randomBytes(32).toString('base64url');
-  const response = await cadenceGatewayRequest('/tasks', { id, projectId, grant, kind });
+  const token = cadenceAccountToken();
+  if (!token) throw new Error(CADENCE_INACTIVE_MESSAGE);
+  const response = await fetchCadence('/tasks', { id, projectId, grant, kind }, token);
   await response.body?.cancel();
   if (response.status === 409) throw new Error('CADENCE_TASK_BUDGET');
   if (response.status === 402) throw new Error('CADENCE_WALLET_BALANCE');
@@ -60,7 +90,7 @@ export async function createCadenceRunGrant(id: string, projectId?: string | nul
   return {
     token: grant,
     close: async (outcome?: 'succeeded' | 'failed' | 'canceled') => {
-      const closed = await cadenceGatewayRequest('/tasks/close', { id, grant, outcome });
+      const closed = await fetchCadence('/tasks/close', { id, grant, outcome }, token);
       await closed.body?.cancel();
       if (!closed.ok) throw new Error('Could not close the Cadence task.');
     },

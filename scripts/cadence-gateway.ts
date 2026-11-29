@@ -1,11 +1,13 @@
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { CadenceTaskUsage, CadenceTokenUsage, CadenceUsageSnapshot } from '../packages/contracts/src/api/cadenceUsage.ts';
 import { adminPage, adminScript } from './cadence-admin-page.ts';
+import { createCustomerLedger, CustomerActionError } from './cadence-customers.ts';
 import { createOperations, isCadenceTaskKind, isCadenceTaskOutcome, type ProviderOutcome } from './cadence-operations.ts';
 import { allowedTextRequest, flashRates, record, reserveMicros, usageReader } from './cadence-meter.ts';
 
@@ -58,6 +60,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS cadence_tasks_recent ON model_tasks(account, started_at DESC);
   CREATE INDEX IF NOT EXISTS cadence_requests_account ON requests(account);
 `);
+const customers = createCustomerLedger(db, transaction);
 const operations = createOperations(db);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const lookup = db.prepare('SELECT 1 FROM accounts WHERE token_hash = ?');
@@ -138,18 +141,32 @@ function walletBalance(account: string): number {
 }
 
 function snapshot(account: string): CadenceUsageSnapshot {
+  const retail = customers.exists(account);
+  const totals = sumAccount.get(account) as unknown as CadenceTokenUsage;
+  const tasks = recentTasks.all(account) as unknown as CadenceTaskUsage[];
+  if (retail) {
+    const charges = customers.accountUsage.get(account);
+    totals.costMicros = Number(charges?.costMicros ?? 0);
+    totals.heldMicros = Number(charges?.heldMicros ?? 0);
+    const byTask = new Map(customers.latestUsage.all({ '?1': account }).map((row) => [row.task, row]));
+    for (const task of tasks) {
+      task.costMicros = Number(byTask.get(task.id)?.costMicros ?? 0);
+      task.heldMicros = Number(byTask.get(task.id)?.heldMicros ?? 0);
+    }
+  }
   return {
-    balanceMicros: walletBalance(account),
+    billing: retail ? 'retail' : 'supplier',
+    balanceMicros: retail ? customers.available(account) : walletBalance(account),
     budgetMicros: budgetFor(account),
     minBudgetMicros,
     maxBudgetMicros,
-    totals: sumAccount.get(account) as unknown as CadenceTokenUsage,
+    totals,
     activity: dailyActivity.all(account) as unknown as CadenceUsageSnapshot['activity'],
-    tasks: recentTasks.all(account) as unknown as CadenceTaskUsage[],
+    tasks,
   };
 }
 
-const [action = 'serve', id, yuan] = process.argv.slice(2);
+const [action = 'serve', id, yuan, reference] = process.argv.slice(2);
 if (action === 'issue') {
   const token = randomBytes(32).toString('base64url');
   const account = digest(token);
@@ -163,13 +180,25 @@ if (action === 'issue') {
   const [whole, fraction = ''] = yuan.split('.');
   const micros = Number(whole) * 1_000_000 + Number(fraction.padEnd(6, '0'));
   if (action === 'fund' && micros === 0) throw new Error('Funding amount must be positive.');
-  if (!lookup.get(id)) throw new Error('Unknown account ID');
+  if (!lookup.get(id) || customers.exists(id)) throw new Error('Unknown supplier-preview account ID');
   const update = transaction(() => {
     const result = action === 'open-wallet' ? openWallet.run(id, micros) : fundWallet.run(id, micros);
     if (result.changes) operations.fund.run(id, action, micros);
     return { applied: Boolean(result.changes), balanceMicros: walletBalance(id) };
   });
   console.log(JSON.stringify(update));
+  db.close();
+} else if (action === 'mint-vouchers') {
+  if (!id || !/^\d+$/.test(id) || (yuan !== undefined && !/^\d+$/.test(yuan)) || reference) {
+    throw new Error('Usage: mint-vouchers <amount in fen> [count]');
+  }
+  console.log(customers.mintVouchers(Number(id), Number(yuan ?? 1)).join('\n'));
+  db.close();
+} else if (action === 'confirm-recharge') {
+  if (!id || !yuan || !/^\d+$/.test(yuan) || !reference) {
+    throw new Error('Usage: confirm-recharge <order ID> <amount in fen> <verified payment reference>');
+  }
+  console.log(JSON.stringify(customers.confirmRecharge(id, Number(yuan), reference)));
   db.close();
 } else if (action === 'serve') {
   const upstreamKey = env.CADENCE_UPSTREAM_KEY;
@@ -194,6 +223,25 @@ if (action === 'issue') {
     throw new Error('CADENCE_ADMIN_TOKEN must be a separate 43-character base64url secret.');
   }
   const adminDigest = adminToken ? Buffer.from(digest(adminToken), 'hex') : null;
+  const customerEnabled = env.CADENCE_CUSTOMERS_ENABLED === '1';
+  const rawCheckoutUrl = env.CADENCE_CHECKOUT_URL?.trim();
+  const shopUrl = rawCheckoutUrl ? URL.parse(rawCheckoutUrl) : null;
+  if (rawCheckoutUrl && (!shopUrl || shopUrl.protocol !== 'https:' || shopUrl.port
+    || shopUrl.username || shopUrl.password || shopUrl.search || shopUrl.hash
+    || !['wzyp.cn', 'www.wzyp.cn', 'pay.ldxp.cn', 'www.ldxp.cn'].includes(shopUrl.hostname)
+    || !/^\/shop\/[A-Za-z0-9_-]+\/?$/.test(shopUrl.pathname))) {
+    throw new Error('CADENCE_CHECKOUT_URL must be the public HTTPS storefront URL.');
+  }
+  const rawRetailRate = env.CADENCE_RETAIL_RATE_BPS?.trim();
+  const retailRate = rawRetailRate ? Number(rawRetailRate) : 0;
+  if (rawRetailRate && (!/^\d+$/.test(rawRetailRate) || !Number.isSafeInteger(retailRate) || retailRate <= 10_000 || retailRate > 100_000)) {
+    throw new Error('CADENCE_RETAIL_RATE_BPS must exceed 10000 and be at most 100000.');
+  }
+  const localTest = env.CADENCE_LOCAL_TEST === '1' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname);
+  const checkoutUrl = !localTest && retailRate > 0 ? shopUrl?.href ?? null : null;
+  const customerProfile = (account: string) => ({
+    ...customers.profile(account, retailRate > 0, checkoutUrl), localTest,
+  });
   const active = new Set<string>();
   const port = Number(env.CADENCE_GATEWAY_PORT ?? 7789);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid gateway port.');
@@ -207,12 +255,12 @@ if (action === 'issue') {
     json(res, status, { error: { message } });
   }
 
-  async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
+  async function body(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<Record<string, unknown>> {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
       size += chunk.length;
-      if (size > 1024 * 1024) throw new Error('Model request exceeds 1 MB');
+      if (size > maxBytes) throw new Error('Request body is too large.');
       chunks.push(chunk);
     }
     const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -227,34 +275,85 @@ if (action === 'issue') {
     if (url?.pathname === '/admin' || url?.pathname.startsWith('/admin/')) {
       if (!adminDigest || req.method !== 'GET') return reject(res, 404, 'Unknown route.');
       const path = url.pathname;
+      if (path === '/admin/arcade-v1.jpg') {
+        try {
+          const picture = await readFile(new URL('./cadence-admin-arcade.jpg', import.meta.url));
+          res.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Cache-Control': 'public, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          return res.end(picture);
+        } catch {
+          return reject(res, 404, 'Admin artwork is unavailable.');
+        }
+      }
       if (path === '/admin' || path === '/admin/app.js') {
         const page = path === '/admin';
         res.writeHead(200, {
           'Content-Type': page ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8',
           'Cache-Control': 'no-store',
-          'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+          'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'no-referrer',
         });
         return res.end(page ? adminPage : adminScript);
       }
-      if (path !== '/admin/api/usage') return reject(res, 404, 'Unknown route.');
+      if (path !== '/admin/api/usage' && path !== '/admin/api/customers') return reject(res, 404, 'Unknown route.');
       if (!tokenHash || !timingSafeEqual(adminDigest, Buffer.from(tokenHash, 'hex'))) {
         return reject(res, 401, 'Invalid Cadence admin token.');
       }
       try {
-        const report = operations.report(url.searchParams);
+        const report = path === '/admin/api/customers' ? customers.report(url.searchParams) : operations.report(url.searchParams);
         return report ? json(res, 200, report) : reject(res, 400, 'Invalid report filters.');
       } catch {
         return reject(res, 500, 'The operations report is temporarily unavailable.');
+      }
+    }
+    if (url?.pathname.startsWith('/customer/')) {
+      if (!customerEnabled) return reject(res, 404, '客户注册暂未开放。');
+      const path = url.pathname;
+      try {
+        if (req.method === 'POST' && (path === '/customer/register' || path === '/customer/login')) {
+          if (!req.headers['content-type']?.startsWith('application/json')) return reject(res, 415, 'Expected JSON.');
+          const result = await customers.authenticate(await body(req, 4096), path === '/customer/register');
+          return json(res, path === '/customer/register' ? 201 : 200, {
+            ...customerProfile(result.account), token: result.token,
+          });
+        }
+        const customer = tokenHash && customers.sessionAccount(tokenHash);
+        if (!customer) return reject(res, 401, '请先登录 Cadence。');
+        if (req.method === 'GET' && path === '/customer/profile') return json(res, 200, customerProfile(customer));
+        if (req.method === 'POST' && path === '/customer/logout') {
+          customers.revoke(tokenHash);
+          return json(res, 200, { signedOut: true });
+        }
+        if (req.method === 'POST' && path === '/customer/redeem') {
+          if (!req.headers['content-type']?.startsWith('application/json')) return reject(res, 415, 'Expected JSON.');
+          const result = customers.redeemVoucher(customer, await body(req, 4096));
+          return json(res, 200, { ...result, profile: customerProfile(customer) });
+        }
+        if (req.method === 'POST' && path === '/customer/orders') {
+          if (!req.headers['content-type']?.startsWith('application/json')) return reject(res, 415, 'Expected JSON.');
+          const order = customers.createOrder(customer, await body(req, 4096));
+          return json(res, 201, order);
+        }
+        return reject(res, 404, 'Unknown route.');
+      } catch (error) {
+        if (error instanceof CustomerActionError) return reject(res, error.status, error.message);
+        return reject(res, 400, '客户请求无法处理。');
       }
     }
     const modelRoute = req.url === '/v1/chat/completions';
     const task = tokenHash && (modelRoute || req.url === '/v1/models')
       ? findGrant.get(tokenHash, Date.now())
       : undefined;
-    const account = typeof task?.account === 'string' ? task.account : tokenHash;
+    const account = typeof task?.account === 'string' ? task.account
+      : (customerEnabled && tokenHash ? customers.sessionAccount(tokenHash) : undefined) ?? tokenHash;
     if (!account || !lookup.get(account)) return reject(res, 401, 'Invalid Cadence account token.');
+    const retail = customers.exists(account);
+    if (retail && (!customerEnabled || (!task && account === tokenHash))) return reject(res, 401, 'Invalid Cadence session.');
+    const available = () => retail ? customers.available(account) : walletBalance(account);
     if (req.method === 'GET' && req.url === '/v1/models') {
       return json(res, 200, { object: 'list', data: [{ id: 'design', object: 'model', owned_by: 'cadence' }] });
     }
@@ -285,7 +384,8 @@ if (action === 'issue') {
           return reject(res, 400, 'Invalid project identifier.');
         }
         if (kind !== undefined && !isCadenceTaskKind(kind)) return reject(res, 400, 'Invalid task kind.');
-        if (walletBalance(account) === 0) return reject(res, 402, walletMessage);
+        if (retail && !retailRate) return reject(res, 503, 'Cadence retail pricing has not been configured.');
+        if (available() === 0) return reject(res, 402, walletMessage);
         const created = transaction(() => {
           const grantHash = digest(grant);
           const previous = storedGrant.get(account, id);
@@ -308,7 +408,8 @@ if (action === 'issue') {
     if (!task || typeof task.id !== 'string') return reject(res, 403, 'Cadence model calls require a task grant.');
     const taskId = task.id;
     if (task.limit_reason) return reject(res, 402, 'CADENCE_TASK_BUDGET: This task reached its budget.');
-    if (walletBalance(account) === 0) {
+    if (retail && !retailRate) return reject(res, 503, 'Cadence retail pricing has not been configured.');
+    if (available() === 0) {
       operations.walletBlock.run(account, taskId);
       return reject(res, 402, walletMessage);
     }
@@ -350,23 +451,26 @@ if (action === 'issue') {
       request[limitField] = outputLimit;
       if (controller.signal.aborted) return;
       const reserve = reserveMicros(request, outputLimit);
+      const chargeReserve = retail ? customers.quote(reserve, retailRate) : reserve;
       const admission = transaction(() => {
         const grant = findGrant.get(tokenHash, Date.now());
         if (!grant) return 'expired';
         if (grant.limit_reason) return grant.limit_reason === 'calls' ? 'calls' : 'cost';
         const current = taskBudgetUsage.get(account, taskId) as Pick<CadenceTokenUsage, 'requests' | 'costMicros' | 'heldMicros'>;
+        const spending = retail ? customers.taskUsage.get(account, taskId) : current;
         const limit = current.requests >= maxCalls ? 'calls'
-          : current.costMicros + current.heldMicros + reserve > Number(grant.budget_micros) ? 'cost' : null;
+          : Number(spending?.costMicros ?? 0) + Number(spending?.heldMicros ?? 0) + chargeReserve > Number(grant.budget_micros) ? 'cost' : null;
         if (limit) {
           markLimit.run(limit, account, taskId);
           return limit;
         }
-        if (!reserveWallet.run(reserve, account, reserve).changes) {
+        if (!(retail ? customers.reserveCharge(account, chargeReserve) : reserveWallet.run(reserve, account, reserve).changes)) {
           operations.walletBlock.run(account, taskId);
           return 'wallet';
         }
         const requestId = log.run(account).lastInsertRowid;
         addMeter.run(requestId, account, taskId, reserve);
+        if (retail) customers.recordCharge.run(requestId, account, taskId, retailRate, chargeReserve);
         operations.admit.run(requestId, account, taskId, model);
         return requestId;
       });
@@ -422,11 +526,13 @@ if (action === 'issue') {
             const recorded = providerOutcome === 'delivered' && !usage ? 'missing_usage' : providerOutcome;
             operations.settle.run(recorded, providerStatus, Math.max(0, Date.now() - startedAt.getTime()), reservation);
             if (!mayBeBillable) {
-              settleWallet.run(reservedMicros, account);
+              if (retail) customers.settleCharge(reservation, null, true);
+              else settleWallet.run(reservedMicros, account);
             } else if (usage) {
               const cost = Math.ceil(usage.inputHit * rates.hit + usage.inputMiss * rates.miss + usage.output * rates.output);
               settleMeter.run(cost, usage.inputMiss, usage.inputHit, usage.output, reservation);
-              settleWallet.run(reservedMicros - cost, account);
+              if (retail) customers.settleCharge(reservation, cost, false);
+              else settleWallet.run(reservedMicros - cost, account);
             }
           });
         }
@@ -444,5 +550,5 @@ if (action === 'issue') {
     if (address && typeof address !== 'string') console.log('Cadence model gateway listening on 127.0.0.1:' + address.port);
   });
 } else {
-  throw new Error('Use serve, issue, open-wallet or fund.');
+  throw new Error('Use serve, issue, open-wallet, fund, confirm-recharge or mint-vouchers.');
 }

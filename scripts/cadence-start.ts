@@ -20,7 +20,11 @@ function run(command: string, args: string[]) {
 if (!existsSync(pi) || !existsSync(shim('pnpm'))) {
   run('npm', ['install', '--prefix', localTools, '--no-audit', '--no-fund', '--save-exact', '@earendil-works/pi-coding-agent@1.6.1', 'pnpm@10.33.2']);
 }
-const data = join(root, '.tmp', 'cadence-data');
+const namespace = process.env.CADENCE_DEV_NAMESPACE?.trim() || 'cadence';
+if (!/^[a-z0-9][a-z0-9-]{0,23}$/.test(namespace)) {
+  throw new Error('CADENCE_DEV_NAMESPACE must be a short lowercase name.');
+}
+const data = join(root, '.tmp', namespace === 'cadence' ? 'cadence-data' : 'cadence-data-' + namespace);
 const agentDir = join(data, 'runtime-homes', 'pi');
 mkdirSync(agentDir, { recursive: true });
 process.env.OD_DATA_DIR = data;
@@ -34,7 +38,7 @@ process.env.PI_OFFLINE = '1';
 process.env.CADENCE_MANAGED_MODE = '1';
 process.env.NEXT_PUBLIC_CADENCE_MANAGED = '1';
 if (process.argv[2] === 'stop') {
-  run('pnpm', ['tools-dev', 'stop', '--namespace', 'cadence']);
+  run('pnpm', ['tools-dev', 'stop', '--namespace', namespace]);
   process.exit(0);
 }
 
@@ -45,7 +49,6 @@ if (gatewayUrl) {
       (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
     throw new Error('CADENCE_GATEWAY_URL must be an HTTPS API root ending in /v1, or a loopback HTTP test URL.');
   }
-  if (!process.env.CADENCE_GATEWAY_TOKEN?.trim()) throw new Error('Set CADENCE_GATEWAY_TOKEN to a Cadence account token.');
   const maxOutputTokens = Number(process.env.CADENCE_MAX_OUTPUT_TOKENS ?? 4096);
   if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 32768) {
     throw new Error('CADENCE_MAX_OUTPUT_TOKENS must be an integer between 1 and 32768.');
@@ -61,4 +64,4 @@ if (gatewayUrl) {
     defaultProvider: 'cadence', defaultModel: 'design', enabledModels: ['cadence/design'],
   }, null, 2));
 }
-run('pnpm', ['tools-dev', 'start', 'desktop', '--namespace', 'cadence']);
+run('pnpm', ['tools-dev', 'start', 'desktop', '--namespace', namespace]);
