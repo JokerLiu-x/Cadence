@@ -1,19 +1,22 @@
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { CadenceTaskUsage, CadenceTokenUsage, CadenceUsageSnapshot } from '../packages/contracts/src/api/cadenceUsage.ts';
+import { adminPage, adminScript } from './cadence-admin-page.ts';
+import { createOperations, isCadenceTaskKind, isCadenceTaskOutcome, type ProviderOutcome } from './cadence-operations.ts';
 import { allowedTextRequest, flashRates, record, reserveMicros, usageReader } from './cadence-meter.ts';
 
 // The workspace still targets Node 20 type declarations. The gateway runs on Node 24.
 type SqlParameter = string | number | bigint;
-type Ledger = {
+type NamedParameters = Record<string, SqlParameter>;
+export type Ledger = {
   exec(sql: string): void;
   prepare(sql: string): {
-    get(...values: SqlParameter[]): Record<string, unknown> | undefined;
-    all(...values: SqlParameter[]): Array<Record<string, unknown>>;
+    get(...values: Array<SqlParameter | NamedParameters>): Record<string, unknown> | undefined;
+    all(...values: Array<SqlParameter | NamedParameters>): Array<Record<string, unknown>>;
     run(...values: SqlParameter[]): { changes: number | bigint; lastInsertRowid: number | bigint };
   };
   close(): void;
@@ -55,6 +58,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS cadence_tasks_recent ON model_tasks(account, started_at DESC);
   CREATE INDEX IF NOT EXISTS cadence_requests_account ON requests(account);
 `);
+const operations = createOperations(db);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const lookup = db.prepare('SELECT 1 FROM accounts WHERE token_hash = ?');
 const wallet = db.prepare('SELECT available_micros FROM account_wallets WHERE account = ?');
@@ -80,6 +84,7 @@ const createTask = db.prepare(`INSERT INTO model_tasks (account, id, project_id,
   VALUES (?, ?, NULLIF(?, ''), ?, ?, ?) ON CONFLICT(account, id) DO UPDATE SET
   grant_hash = excluded.grant_hash, expires_at = excluded.expires_at
   WHERE model_tasks.project_id IS excluded.project_id AND model_tasks.limit_reason IS NULL`);
+const storedGrant = db.prepare('SELECT grant_hash, expires_at FROM model_tasks WHERE account = ? AND id = ?');
 const closeGrant = db.prepare('UPDATE model_tasks SET expires_at = 0 WHERE account = ? AND id = ? AND grant_hash = ?');
 const findGrant = db.prepare('SELECT account, id, budget_micros, limit_reason FROM model_tasks WHERE grant_hash = ? AND expires_at > ?');
 const markLimit = db.prepare('UPDATE model_tasks SET limit_reason = ? WHERE account = ? AND id = ?');
@@ -95,7 +100,9 @@ const meterCols = `
   COALESCE(SUM(CASE WHEN r.id IS NOT NULL AND m.cost_micros IS NULL THEN 1 ELSE 0 END), 0) AS unreported,
   COALESCE(SUM(CASE WHEN r.id IS NOT NULL AND m.cost_micros IS NULL THEN m.reserve_micros ELSE 0 END), 0) AS heldMicros`;
 const meteredRequests = "JOIN requests r ON r.id = m.request_id AND r.state != 'refunded'";
-const sumTask = db.prepare(`SELECT ${meterCols} FROM request_meter m ${meteredRequests} WHERE m.account = ? AND m.task = ?`);
+const taskBudgetUsage = db.prepare(`SELECT COUNT(*) AS requests, COALESCE(SUM(m.cost_micros), 0) AS costMicros,
+  COALESCE(SUM(m.reserve_micros) FILTER (WHERE r.state != 'refunded' AND m.cost_micros IS NULL), 0) AS heldMicros
+  FROM request_meter m JOIN requests r ON r.id = m.request_id WHERE m.account = ? AND m.task = ?`);
 const sumAccount = db.prepare(`SELECT ${meterCols} FROM request_meter m ${meteredRequests} WHERE m.account = ?`);
 const recentTasks = db.prepare(`SELECT t.id, t.project_id AS projectId, t.budget_micros AS budgetMicros,
   t.limit_reason AS limitReason, strftime('%Y-%m-%dT%H:%M:%SZ', t.started_at) AS startedAt,
@@ -157,8 +164,12 @@ if (action === 'issue') {
   const micros = Number(whole) * 1_000_000 + Number(fraction.padEnd(6, '0'));
   if (action === 'fund' && micros === 0) throw new Error('Funding amount must be positive.');
   if (!lookup.get(id)) throw new Error('Unknown account ID');
-  const result = action === 'open-wallet' ? openWallet.run(id, micros) : fundWallet.run(id, micros);
-  console.log(JSON.stringify({ applied: Boolean(result.changes), balanceMicros: walletBalance(id) }));
+  const update = transaction(() => {
+    const result = action === 'open-wallet' ? openWallet.run(id, micros) : fundWallet.run(id, micros);
+    if (result.changes) operations.fund.run(id, action, micros);
+    return { applied: Boolean(result.changes), balanceMicros: walletBalance(id) };
+  });
+  console.log(JSON.stringify(update));
   db.close();
 } else if (action === 'serve') {
   const upstreamKey = env.CADENCE_UPSTREAM_KEY;
@@ -178,6 +189,11 @@ if (action === 'issue') {
   if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 32768) {
     throw new Error('CADENCE_MAX_OUTPUT_TOKENS must be an integer between 1 and 32768.');
   }
+  const adminToken = env.CADENCE_ADMIN_TOKEN?.trim();
+  if (adminToken && (!tokenPattern.test(adminToken) || lookup.get(digest(adminToken)))) {
+    throw new Error('CADENCE_ADMIN_TOKEN must be a separate 43-character base64url secret.');
+  }
+  const adminDigest = adminToken ? Buffer.from(digest(adminToken), 'hex') : null;
   const active = new Set<string>();
   const port = Number(env.CADENCE_GATEWAY_PORT ?? 7789);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid gateway port.');
@@ -207,6 +223,32 @@ if (action === 'issue') {
   const server = createServer(async (req, res) => {
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(req.headers.authorization ?? '')?.[1];
     const tokenHash = token ? digest(token) : '';
+    const url = URL.parse(req.url ?? '', 'http://127.0.0.1');
+    if (url?.pathname === '/admin' || url?.pathname.startsWith('/admin/')) {
+      if (!adminDigest || req.method !== 'GET') return reject(res, 404, 'Unknown route.');
+      const path = url.pathname;
+      if (path === '/admin' || path === '/admin/app.js') {
+        const page = path === '/admin';
+        res.writeHead(200, {
+          'Content-Type': page ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        });
+        return res.end(page ? adminPage : adminScript);
+      }
+      if (path !== '/admin/api/usage') return reject(res, 404, 'Unknown route.');
+      if (!tokenHash || !timingSafeEqual(adminDigest, Buffer.from(tokenHash, 'hex'))) {
+        return reject(res, 401, 'Invalid Cadence admin token.');
+      }
+      try {
+        const report = operations.report(url.searchParams);
+        return report ? json(res, 200, report) : reject(res, 400, 'Invalid report filters.');
+      } catch {
+        return reject(res, 500, 'The operations report is temporarily unavailable.');
+      }
+    }
     const modelRoute = req.url === '/v1/chat/completions';
     const task = tokenHash && (modelRoute || req.url === '/v1/models')
       ? findGrant.get(tokenHash, Date.now())
@@ -228,23 +270,35 @@ if (action === 'issue') {
           saveBudget.run(account, budget);
           return json(res, 200, snapshot(account));
         }
-        const { id, projectId, grant } = data;
+        const { id, projectId, grant, kind, outcome } = data;
         if (typeof id !== 'string' || !idPattern.test(id) || typeof grant !== 'string' || !tokenPattern.test(grant)) {
           return reject(res, 400, 'Invalid task registration.');
         }
         if (req.url === '/tasks/close') {
-          closeGrant.run(account, id, digest(grant));
+          if (outcome !== undefined && !isCadenceTaskOutcome(outcome)) return reject(res, 400, 'Invalid task outcome.');
+          transaction(() => {
+            if (closeGrant.run(account, id, digest(grant)).changes) operations.close.run(account, id, outcome ?? '');
+          });
           return json(res, 200, { id });
         }
         if (projectId != null && (typeof projectId !== 'string' || !idPattern.test(projectId))) {
           return reject(res, 400, 'Invalid project identifier.');
         }
+        if (kind !== undefined && !isCadenceTaskKind(kind)) return reject(res, 400, 'Invalid task kind.');
         if (walletBalance(account) === 0) return reject(res, 402, walletMessage);
-        const created = transaction(() => createTask.run(
-          account, id, typeof projectId === 'string' ? projectId : '', digest(grant),
-          Date.now() + 4 * 60 * 60 * 1000, budgetFor(account),
-        ));
-        if (!created.changes) return reject(res, 409, 'Cadence task cannot be reopened.');
+        const created = transaction(() => {
+          const grantHash = digest(grant);
+          const previous = storedGrant.get(account, id);
+          // A repeated registration must not count as another attempt or reopen a closed grant.
+          if (previous?.grant_hash === grantHash && Number(previous.expires_at) <= Date.now()) return false;
+          const result = createTask.run(
+            account, id, typeof projectId === 'string' ? projectId : '', grantHash,
+            Date.now() + 4 * 60 * 60 * 1000, budgetFor(account),
+          );
+          if (result.changes && previous?.grant_hash !== grantHash) operations.register.run(account, id, kind ?? '');
+          return Boolean(result.changes);
+        });
+        if (!created) return reject(res, 409, 'Cadence task cannot be reopened.');
         return json(res, 200, { id });
       } catch {
         return reject(res, 400, 'Unreadable request or invalid Cadence task.');
@@ -254,7 +308,10 @@ if (action === 'issue') {
     if (!task || typeof task.id !== 'string') return reject(res, 403, 'Cadence model calls require a task grant.');
     const taskId = task.id;
     if (task.limit_reason) return reject(res, 402, 'CADENCE_TASK_BUDGET: This task reached its budget.');
-    if (walletBalance(account) === 0) return reject(res, 402, walletMessage);
+    if (walletBalance(account) === 0) {
+      operations.walletBlock.run(account, taskId);
+      return reject(res, 402, walletMessage);
+    }
     if (active.size >= 4 || active.has(account)) return reject(res, 429, 'A model request is already running.');
     active.add(account);
     let reserved: number | bigint | undefined;
@@ -262,6 +319,8 @@ if (action === 'issue') {
     let mayBeBillable = false;
     let usageStream: ReturnType<typeof usageReader> | undefined;
     let startedAt = new Date();
+    let providerStatus = 0;
+    let providerOutcome: ProviderOutcome = 'transport_error';
     const controller = new AbortController();
     res.once('close', () => controller.abort());
     try {
@@ -295,16 +354,20 @@ if (action === 'issue') {
         const grant = findGrant.get(tokenHash, Date.now());
         if (!grant) return 'expired';
         if (grant.limit_reason) return grant.limit_reason === 'calls' ? 'calls' : 'cost';
-        const current = sumTask.get(account, taskId) as unknown as CadenceTokenUsage;
+        const current = taskBudgetUsage.get(account, taskId) as Pick<CadenceTokenUsage, 'requests' | 'costMicros' | 'heldMicros'>;
         const limit = current.requests >= maxCalls ? 'calls'
           : current.costMicros + current.heldMicros + reserve > Number(grant.budget_micros) ? 'cost' : null;
         if (limit) {
           markLimit.run(limit, account, taskId);
           return limit;
         }
-        if (!reserveWallet.run(reserve, account, reserve).changes) return 'wallet';
+        if (!reserveWallet.run(reserve, account, reserve).changes) {
+          operations.walletBlock.run(account, taskId);
+          return 'wallet';
+        }
         const requestId = log.run(account).lastInsertRowid;
         addMeter.run(requestId, account, taskId, reserve);
+        operations.admit.run(requestId, account, taskId, model);
         return requestId;
       });
       if (admission === 'expired') return reject(res, 403, 'Cadence task authorization expired.');
@@ -324,8 +387,10 @@ if (action === 'issue') {
         body: JSON.stringify(request),
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]),
       });
+      providerStatus = response.status;
       if (!response.ok) {
         mayBeBillable = false;
+        providerOutcome = 'rejected';
         await response.body?.cancel();
         return reject(res, 502, 'The model provider did not accept the request.');
       }
@@ -341,7 +406,9 @@ if (action === 'issue') {
         },
       });
       await pipeline(Readable.fromWeb(response.body), meter, res);
+      providerOutcome = 'delivered';
     } catch {
+      if (mayBeBillable && controller.signal.aborted) providerOutcome = 'canceled';
       if (!res.headersSent && !res.destroyed) reject(res, 502, 'The model provider is unavailable.');
       else if (!res.destroyed) res.destroy();
     } finally {
@@ -352,6 +419,8 @@ if (action === 'issue') {
           const rates = flashRates(startedAt);
           transaction(() => {
             if (!settle.run(mayBeBillable ? 'charged' : 'refunded', reservation).changes) return;
+            const recorded = providerOutcome === 'delivered' && !usage ? 'missing_usage' : providerOutcome;
+            operations.settle.run(recorded, providerStatus, Math.max(0, Date.now() - startedAt.getTime()), reservation);
             if (!mayBeBillable) {
               settleWallet.run(reservedMicros, account);
             } else if (usage) {

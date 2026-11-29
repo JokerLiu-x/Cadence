@@ -69,8 +69,10 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
   await once(provider, 'listening');
   const port = (provider.address() as { port: number }).port;
   const script = fileURLToPath(new URL('../../../scripts/cadence-gateway.ts', import.meta.url));
+  const adminToken = randomBytes(32).toString('base64url');
   const childEnv = {
     ...process.env,
+    CADENCE_ADMIN_TOKEN: adminToken,
     CADENCE_LEDGER_PATH: ledgerPath,
     CADENCE_GATEWAY_PORT: '0',
     CADENCE_UPSTREAM_URL: 'http://127.0.0.1:' + port,
@@ -84,6 +86,16 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
   const existing = new DatabaseSync(ledgerPath);
   existing.prepare('UPDATE accounts SET balance = 54 WHERE token_hash = ?').run(account.account);
   existing.prepare("INSERT INTO requests (account, state) VALUES (?, 'charged')").run(account.account);
+  existing.prepare(`
+    INSERT INTO model_tasks (account, id, grant_hash, expires_at, budget_micros)
+    VALUES (?, 'legacy-task', 'legacy-grant', 0, 500000)
+  `).run(second.account);
+  existing.exec(`
+    INSERT INTO requests (account, state)
+    SELECT account, 'charged' FROM model_tasks WHERE id = 'legacy-task';
+    INSERT INTO request_meter (request_id, account, task, reserve_micros, cost_micros, input_miss, input_hit, output)
+    SELECT last_insert_rowid(), account, id, 900, 50, 20, 80, 3 FROM model_tasks WHERE id = 'legacy-task';
+  `);
   existing.close();
 
   const gateway = spawn(process.execPath, [script, 'serve'], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -106,7 +118,7 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
     };
     async function task(id: string, token = account.token) {
       const grant = randomBytes(32).toString('base64url');
-      const response = await api('/tasks', token, { id, projectId: 'project-one', grant });
+      const response = await api('/tasks', token, { id, projectId: 'project-one', grant, kind: 'deck' });
       assert.equal(response.status, 200);
       return grant;
     }
@@ -117,6 +129,19 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
       return { status: response.status, text: await response.text() };
     }
 
+    const report = (query = '', token = adminToken) => api('/admin/api/usage' + query, token);
+    assert.equal((await report('', account.token)).status, 401);
+    assert.equal((await api('/usage', adminToken)).status, 401);
+    assert.equal((await report('?days=400')).status, 400);
+    assert.equal((await report('?kind=free-text')).status, 400);
+    const page = await fetch(base + '/admin');
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /Cadence 运营后台/);
+    assert.match(page.headers.get('Content-Security-Policy') ?? '', /frame-ancestors 'none'/);
+    const scriptResponse = await fetch(base + '/admin/app.js');
+    assert.equal(scriptResponse.status, 200);
+    const scriptBody = await scriptResponse.text();
+    assert.doesNotThrow(() => new Function(scriptBody));
     assert.equal((await snapshot()).balanceMicros, 0);
     assert.equal((await snapshot()).totals.requests, 0);
     assert.equal((await api('/tasks', account.token, {
@@ -148,11 +173,20 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
       applied: false, balanceMicros: after.balanceMicros,
     });
     assert.equal(after.activity[0]?.tokens, 2100);
-    assert.equal((await snapshot(second.token)).totals.requests, 0);
-    assert.equal((await model(sameIdOtherAccount)).status, 200);
     assert.equal((await snapshot(second.token)).totals.requests, 1);
+    assert.equal((await model(sameIdOtherAccount)).status, 200);
+    assert.equal((await snapshot(second.token)).totals.requests, 2);
     assert.equal((await api('/tasks/close', account.token, { id: 'task-one', grant })).status, 200);
+    assert.equal((await api('/tasks/close', account.token, { id: 'task-one', grant, outcome: 'failed' })).status, 200);
+    assert.equal((await api('/tasks/close', account.token, { id: 'task-one', grant, outcome: 'succeeded' })).status, 200);
     assert.equal((await model(grant)).status, 401);
+    const retried = await task('task-one');
+    assert.equal((await api('/tasks', account.token, {
+      id: 'task-one', projectId: 'project-one', grant: retried, kind: 'deck',
+    })).status, 200);
+    assert.equal((await api('/tasks/close', account.token, { id: 'task-one', grant, outcome: 'failed' })).status, 200);
+    assert.equal((await model(retried, 'private sample prompt')).status, 200);
+    assert.equal((await api('/tasks/close', account.token, { id: 'task-one', grant: retried, outcome: 'succeeded' })).status, 200);
 
     const budget = await api('/usage/budget', account.token, { budgetMicros: 100_000 });
     assert.equal(budget.status, 200);
@@ -172,12 +206,54 @@ test('records streaming and ordinary usage, rejects over-budget calls, and isola
 
     assert.equal((await api('/usage/budget', account.token, { budgetMicros: 600_000 })).status, 200);
     const rounds = await task('rounds-limited');
-    for (let call = 0; call < 12; call += 1) assert.equal((await model(rounds)).status, 200);
+    assert.equal((await model(rounds, 'reject')).status, 502);
+    for (let call = 0; call < 11; call += 1) assert.equal((await model(rounds)).status, 200);
     assert.equal((await model(rounds)).status, 402);
     const final = await snapshot();
     assert.equal(final.tasks.find((entry) => entry.id === 'rounds-limited')?.limitReason, 'calls');
     assert.equal(final.tasks.find((entry) => entry.id === 'cost-limited')?.budgetMicros, 100_000);
     assert.equal(final.balanceMicros, 2_000_000 - final.totals.costMicros - final.totals.heldMicros);
+
+    const filtered = await report('?days=7&kind=deck&account=' + account.account);
+    const serialized = await filtered.text();
+    assert.equal(filtered.status, 200, serialized);
+    const stats = JSON.parse(serialized);
+    assert.equal(stats.totals.tasks, 3);
+    assert.equal(stats.totals.activeAccounts, 1);
+    assert.equal(stats.totals.succeeded, 1);
+    assert.equal(stats.totals.pending, 1);
+    assert.deepEqual(stats.legacyRequests, { requests: 0, refunded: 0 });
+    assert.equal(stats.totals.providerRejected, 2);
+    assert.equal(stats.totals.callLimitTasks, 1);
+    assert.equal(stats.totals.costLimitTasks, 1);
+    assert.equal(stats.totals.costMicros, final.totals.costMicros);
+    assert.equal(stats.totals.retryRequests, 1);
+    assert.ok(stats.totals.retryCostMicros > 0);
+    assert.equal(stats.byKind[0].kind, 'deck');
+    assert.equal(stats.walletCredits.creditedMicros, 2_000_000);
+    assert.equal(stats.walletCredits.entries, 1);
+    const taskDetails = stats.tasks.find((entry: { id: string }) => entry.id === 'task-one');
+    assert.equal(taskDetails.status, 'succeeded');
+    assert.equal(taskDetails.attempts, 2);
+    assert.equal(taskDetails.rejectedStatus, 429);
+    assert.equal(taskDetails.models, 'test');
+    assert.equal(stats.tasks.some((entry: { account: string }) => entry.account === second.account), false);
+    assert.equal(serialized.includes('private sample prompt'), false);
+    assert.equal(serialized.includes('project-one'), false);
+    assert.equal(serialized.includes(account.token), false);
+    assert.equal(serialized.includes(adminToken), false);
+    const legacyResponse = await report('?kind=unknown');
+    assert.equal(legacyResponse.status, 200);
+    const legacy = await legacyResponse.json() as {
+      totals: { legacyTasks: number; costMicros: number };
+      legacyRequests: { requests: number; refunded: number };
+      tasks: Array<{ id: string; status: string; models: string | null }>;
+    };
+    assert.equal(legacy.totals.legacyTasks, 1);
+    assert.deepEqual(legacy.legacyRequests, { requests: 1, refunded: 0 });
+    assert.equal(legacy.totals.costMicros, 50);
+    assert.equal(legacy.tasks[0]?.status, 'legacy');
+    assert.equal(legacy.tasks[0]?.models, null);
   } finally {
     const closed = once(gateway, 'close');
     gateway.kill();

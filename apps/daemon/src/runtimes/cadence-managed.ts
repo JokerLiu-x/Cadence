@@ -50,18 +50,19 @@ export function cadenceGatewayRequest(path: string, body?: Record<string, unknow
   });
 }
 
-export async function createCadenceRunGrant(id: string, projectId?: string | null) {
+export async function createCadenceRunGrant(id: string, projectId?: string | null, kind?: string) {
   const grant = randomBytes(32).toString('base64url');
-  const response = await cadenceGatewayRequest('/tasks', { id, projectId, grant });
+  const response = await cadenceGatewayRequest('/tasks', { id, projectId, grant, kind });
   await response.body?.cancel();
   if (response.status === 409) throw new Error('CADENCE_TASK_BUDGET');
   if (response.status === 402) throw new Error('CADENCE_WALLET_BALANCE');
   if (!response.ok) throw new Error('Could not start a task with the Cadence model service.');
   return {
     token: grant,
-    close: async () => {
-      const closed = await cadenceGatewayRequest('/tasks/close', { id, grant });
+    close: async (outcome?: 'succeeded' | 'failed' | 'canceled') => {
+      const closed = await cadenceGatewayRequest('/tasks/close', { id, grant, outcome });
       await closed.body?.cancel();
+      if (!closed.ok) throw new Error('Could not close the Cadence task.');
     },
   };
 }

@@ -15401,7 +15401,12 @@ export async function startServer({
         return;
       }
       if (managedEndpoint) {
-        cadenceGrant = await createCadenceRunGrant(run.id, run.projectId);
+        const metadata = projectRecord?.metadata;
+        cadenceGrant = await createCadenceRunGrant(run.id, run.projectId, metadata?.intent ?? metadata?.kind);
+        const grant = cadenceGrant;
+        void design.runs.wait(run).then(({ status }) => {
+          if (status === 'succeeded' || status === 'failed' || status === 'canceled') return grant.close(status);
+        }).catch(() => undefined);
         delete env.CADENCE_GATEWAY_TOKEN;
         env.CADENCE_RUN_TOKEN = cadenceGrant.token;
         if (run.cancelRequested || design.runs.isTerminal(run.status)) {
