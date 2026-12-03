@@ -14,12 +14,13 @@ import '../src/components/TestCampaignModal.module.css';
 import '../src/components/HoverTouchpointOverlay.module.css';
 import '../src/components/ProductionCampaignBadge.module.css';
 import '../src/components/OnboardingWelcome.module.css';
+import '../src/styles/cadence-studio.css';
 
 export const metadata: Metadata = {
   title: 'Cadence',
   icons: {
-    icon: '/cadence-icon.svg',
-    apple: '/cadence-icon.svg',
+    icon: '/app-icon.png',
+    apple: '/app-icon.png',
   },
 };
 

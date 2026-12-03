@@ -5,9 +5,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createRequire } from 'node:module';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import type { CadenceTaskUsage, CadenceTokenUsage, CadenceUsageSnapshot } from '../packages/contracts/src/api/cadenceUsage.ts';
 import { adminPage, adminScript } from './cadence-admin-page.ts';
 import { createCustomerLedger, CustomerActionError } from './cadence-customers.ts';
+import { createEmailCodes, directMail } from './cadence-email.ts';
 import { createOperations, isCadenceTaskKind, isCadenceTaskOutcome, type ProviderOutcome } from './cadence-operations.ts';
 import { allowedTextRequest, flashRates, record, reserveMicros, usageReader } from './cadence-meter.ts';
 
@@ -79,6 +81,10 @@ const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const minBudgetMicros = 100_000;
 const maxBudgetMicros = 2_000_000;
 const defaultBudgetMicros = 500_000;
+const supplierTrialAccounts = new Set((env.CADENCE_SUPPLIER_TRIAL_ACCOUNTS ?? '').split(',').map((value) => value.trim()).filter(Boolean));
+if ([...supplierTrialAccounts].some((account) => !/^[a-f0-9]{64}$/.test(account))) {
+  throw new Error('Invalid CADENCE_SUPPLIER_TRIAL_ACCOUNTS.');
+}
 const maxCalls = 12;
 const accountBudget = db.prepare('SELECT budget_micros FROM account_budgets WHERE account = ?');
 const saveBudget = db.prepare(`INSERT INTO account_budgets VALUES (?, ?)
@@ -141,7 +147,7 @@ function walletBalance(account: string): number {
 }
 
 function snapshot(account: string): CadenceUsageSnapshot {
-  const retail = customers.exists(account);
+  const retail = customers.exists(account) && !supplierTrialAccounts.has(account);
   const totals = sumAccount.get(account) as unknown as CadenceTokenUsage;
   const tasks = recentTasks.all(account) as unknown as CadenceTaskUsage[];
   if (retail) {
@@ -180,7 +186,9 @@ if (action === 'issue') {
   const [whole, fraction = ''] = yuan.split('.');
   const micros = Number(whole) * 1_000_000 + Number(fraction.padEnd(6, '0'));
   if (action === 'fund' && micros === 0) throw new Error('Funding amount must be positive.');
-  if (!lookup.get(id) || customers.exists(id)) throw new Error('Unknown supplier-preview account ID');
+  if (!lookup.get(id) || (customers.exists(id) && !supplierTrialAccounts.has(id))) {
+    throw new Error('Unknown supplier-preview account ID');
+  }
   const update = transaction(() => {
     const result = action === 'open-wallet' ? openWallet.run(id, micros) : fundWallet.run(id, micros);
     if (result.changes) operations.fund.run(id, action, micros);
@@ -224,6 +232,11 @@ if (action === 'issue') {
   }
   const adminDigest = adminToken ? Buffer.from(digest(adminToken), 'hex') : null;
   const customerEnabled = env.CADENCE_CUSTOMERS_ENABLED === '1';
+  const authMode = env.CADENCE_CUSTOMER_AUTH ?? 'password';
+  if (authMode !== 'password' && authMode !== 'email') throw new Error('Invalid CADENCE_CUSTOMER_AUTH.');
+  const emailCodes = customerEnabled && authMode === 'email'
+    ? createEmailCodes(db, transaction, env.CADENCE_EMAIL_CODE_SECRET ?? '', directMail(env))
+    : null;
   const rawCheckoutUrl = env.CADENCE_CHECKOUT_URL?.trim();
   const shopUrl = rawCheckoutUrl ? URL.parse(rawCheckoutUrl) : null;
   if (rawCheckoutUrl && (!shopUrl || shopUrl.protocol !== 'https:' || shopUrl.port
@@ -240,7 +253,7 @@ if (action === 'issue') {
   const localTest = env.CADENCE_LOCAL_TEST === '1' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname);
   const checkoutUrl = !localTest && retailRate > 0 ? shopUrl?.href ?? null : null;
   const customerProfile = (account: string) => ({
-    ...customers.profile(account, retailRate > 0, checkoutUrl), localTest,
+    ...customers.profile(account, retailRate > 0, checkoutUrl), localTest, authMode,
   });
   const active = new Set<string>();
   const port = Number(env.CADENCE_GATEWAY_PORT ?? 7789);
@@ -314,15 +327,30 @@ if (action === 'issue') {
       if (!customerEnabled) return reject(res, 404, '客户注册暂未开放。');
       const path = url.pathname;
       try {
+        if (req.method === 'POST' && path === '/customer/email-code') {
+          if (!emailCodes) return reject(res, 404, '邮箱验证码暂未开放。');
+          if (!req.headers['content-type']?.startsWith('application/json')) return reject(res, 415, 'Expected JSON.');
+          return json(res, 202, await emailCodes.send(await body(req, 4096)));
+        }
         if (req.method === 'POST' && (path === '/customer/register' || path === '/customer/login')) {
           if (!req.headers['content-type']?.startsWith('application/json')) return reject(res, 415, 'Expected JSON.');
-          const result = await customers.authenticate(await body(req, 4096), path === '/customer/register');
-          return json(res, path === '/customer/register' ? 201 : 200, {
+          const register = path === '/customer/register';
+          if (emailCodes && register) return reject(res, 403, '请验证 QQ 邮箱后注册。');
+          const input = await body(req, 4096);
+          const result = emailCodes && 'email' in input
+            ? emailCodes.verify(input, customers.signInVerifiedEmail)
+            : await customers.authenticate(input, register);
+          return json(res, register ? 201 : 200, {
             ...customerProfile(result.account), token: result.token,
           });
         }
         const customer = tokenHash && customers.sessionAccount(tokenHash);
-        if (!customer) return reject(res, 401, '请先登录 Cadence。');
+        if (!customer) {
+          if (req.method === 'GET' && path === '/customer/profile') {
+            return json(res, 401, { authMode, error: { message: '请先登录 Cadence。' } });
+          }
+          return reject(res, 401, '请先登录 Cadence。');
+        }
         if (req.method === 'GET' && path === '/customer/profile') return json(res, 200, customerProfile(customer));
         if (req.method === 'POST' && path === '/customer/logout') {
           customers.revoke(tokenHash);
@@ -351,8 +379,11 @@ if (action === 'issue') {
     const account = typeof task?.account === 'string' ? task.account
       : (customerEnabled && tokenHash ? customers.sessionAccount(tokenHash) : undefined) ?? tokenHash;
     if (!account || !lookup.get(account)) return reject(res, 401, 'Invalid Cadence account token.');
-    const retail = customers.exists(account);
-    if (retail && (!customerEnabled || (!task && account === tokenHash))) return reject(res, 401, 'Invalid Cadence session.');
+    const customerAccount = customers.exists(account);
+    if (customerAccount && (!customerEnabled || (!task && account === tokenHash))) return reject(res, 401, 'Invalid Cadence session.');
+    const supplierTrial = supplierTrialAccounts.has(account);
+    const retail = customerAccount && !supplierTrial;
+    const modelEnabled = supplierTrialAccounts.size === 0 || supplierTrial;
     const available = () => retail ? customers.available(account) : walletBalance(account);
     if (req.method === 'GET' && req.url === '/v1/models') {
       return json(res, 200, { object: 'list', data: [{ id: 'design', object: 'model', owned_by: 'cadence' }] });
@@ -384,6 +415,7 @@ if (action === 'issue') {
           return reject(res, 400, 'Invalid project identifier.');
         }
         if (kind !== undefined && !isCadenceTaskKind(kind)) return reject(res, 400, 'Invalid task kind.');
+        if (!modelEnabled) return reject(res, 403, 'Real model generation is limited to invited Cadence test accounts.');
         if (retail && !retailRate) return reject(res, 503, 'Cadence retail pricing has not been configured.');
         if (available() === 0) return reject(res, 402, walletMessage);
         const created = transaction(() => {
@@ -405,6 +437,7 @@ if (action === 'issue') {
       }
     }
     if (req.method !== 'POST' || !modelRoute) return reject(res, 404, 'Unknown route.');
+    if (!modelEnabled) return reject(res, 403, 'Real model generation is limited to invited Cadence test accounts.');
     if (!task || typeof task.id !== 'string') return reject(res, 403, 'Cadence model calls require a task grant.');
     const taskId = task.id;
     if (task.limit_reason) return reject(res, 402, 'CADENCE_TASK_BUDGET: This task reached its budget.');
@@ -509,7 +542,7 @@ if (action === 'issue') {
           callback(null, chunk);
         },
       });
-      await pipeline(Readable.fromWeb(response.body), meter, res);
+      await pipeline(Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>), meter, res);
       providerOutcome = 'delivered';
     } catch {
       if (mayBeBillable && controller.signal.aborted) providerOutcome = 'canceled';

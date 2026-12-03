@@ -44,6 +44,7 @@ import {
   useWorkspaceContext,
 } from '../collab/useWorkspaceContext';
 import { moveWorkspaceProject } from '../state/projects';
+import { CADENCE_MANAGED } from '../state/config';
 import {
   workspaceContextHasWorkspaceIdentity,
   type WorkspaceCollabContext,
@@ -1618,7 +1619,7 @@ export function RecentProjectsStrip({
                 ) : null}
                 <div
                   className={`recent-projects__card-thumb recent-projects__card-thumb-${cover.kind}`}
-                  style={cover.style}
+                  style={CADENCE_MANAGED && cover.kind === 'fallback' ? undefined : cover.style}
                   aria-hidden
                 >
                   <CoverVisibilitySentinel

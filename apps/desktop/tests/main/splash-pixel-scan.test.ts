@@ -1,4 +1,4 @@
-// The splash renders the Home hero's pixel-scan wordmark, and it has to do it
+// The fallback splash renders the pixel-scan wordmark, and it has to do it
 // with everything inlined: the window is up BEFORE the web sidecar, so there is
 // no origin to fetch a bundle, `three`, or the logo SVG from. These specs pin
 // the properties that break silently — a stray external reference, a shader
@@ -21,7 +21,7 @@ const script = splashPixelScanScript();
 const webEngineSource = readFileSync(
   fileURLToPath(new URL('../../../web/src/components/home-hero/pixel-scan/engine.ts', import.meta.url)),
   'utf8',
-);
+).replace(/\r\n/g, '\n');
 
 function webShader(name: 'SHADER' | 'VERT'): string {
   const match = new RegExp(`const ${name} = \`\\n([\\s\\S]*?)\\n\`;`).exec(webEngineSource);

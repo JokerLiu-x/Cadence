@@ -17,7 +17,7 @@
   box-sizing: border-box;
   min-height: 104px;
 }
-:global(html[data-theme="light"]) .memberFrame :global(.entry-main--scroll) {
+:global(html[data-theme="light"]:not(:has([data-cadence-studio]))) .memberFrame :global(.entry-main--scroll) {
   --entry-content-surface: #fcfaf9;
   background: #fcfaf9;
   backdrop-filter: none;
@@ -35,7 +35,7 @@
     box-sizing: border-box;
     min-height: 104px;
   }
-  :global(html:not([data-theme])) .memberFrame :global(.entry-main--scroll) {
+  :global(html:not([data-theme]):not(:has([data-cadence-studio]))) .memberFrame :global(.entry-main--scroll) {
     --entry-content-surface: #fcfaf9;
     background: #fcfaf9;
     backdrop-filter: none;

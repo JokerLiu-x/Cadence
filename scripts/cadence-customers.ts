@@ -130,6 +130,27 @@ export function createCustomerLedger(db: Ledger, transaction: <T>(fn: () => T) =
     }
   }
 
+  function issueSession(account: string) {
+    const token = randomBytes(32).toString('base64url');
+    const now = Date.now();
+    pruneSessions.run(now);
+    newSession.run(sha256(token), account, now + sessionDurationMs);
+    loginTime.run(account);
+    return { token, account };
+  }
+
+  // Called only after email verification, inside the code redemption transaction.
+  function signInVerifiedEmail(email: string) {
+    const existing = credentials.get(email);
+    if (existing) return issueSession(String(existing.account));
+    const account = randomBytes(32).toString('hex');
+    newAccount.run(account);
+    // Email accounts have no usable password. Legacy usernames do not permit '@'.
+    newCustomer.run(account, email, '', '');
+    openBalance.run(account);
+    return issueSession(account);
+  }
+
   async function authenticate(input: Record<string, unknown>, register: boolean) {
     const username = typeof input.username === 'string' ? input.username.trim().toLowerCase() : '';
     const password = input.password;
@@ -143,22 +164,18 @@ export function createCustomerLedger(db: Ledger, transaction: <T>(fn: () => T) =
     if (!register && (!stored || !timingSafeEqual(calculated, Buffer.from(String(stored.password_hash), 'hex')))) {
       throw new CustomerActionError(401, '用户名或密码错误。');
     }
-    const token = randomBytes(32).toString('base64url');
     const account = stored && !register ? String(stored.account) : randomBytes(32).toString('hex');
-    transaction(() => {
+    const result = transaction(() => {
       if (register) {
         if (credentials.get(username)) throw new CustomerActionError(409, '该用户名已被使用。');
         newAccount.run(account);
         newCustomer.run(account, username, salt.toString('hex'), calculated.toString('hex'));
         openBalance.run(account);
       }
-      const now = Date.now();
-      pruneSessions.run(now);
-      newSession.run(sha256(token), account, now + sessionDurationMs);
-      loginTime.run(account);
+      return issueSession(account);
     });
     attempts.delete(username);
-    return { token, account };
+    return result;
   }
 
   function available(account: string): number {
@@ -327,7 +344,7 @@ export function createCustomerLedger(db: Ledger, transaction: <T>(fn: () => T) =
   }
 
   return {
-    authenticate, available, profile, createOrder, confirmRecharge, mintVouchers, redeemVoucher, reserveCharge, settleCharge, report,
+    authenticate, signInVerifiedEmail, available, profile, createOrder, confirmRecharge, mintVouchers, redeemVoucher, reserveCharge, settleCharge, report,
     sessionAccount: (tokenHash: string) => findSession.get(tokenHash, Date.now())?.account as string | undefined,
     revoke: (tokenHash: string) => dropSession.run(tokenHash),
     exists: (account: string) => Boolean(customer.get(account)),

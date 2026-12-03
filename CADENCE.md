@@ -45,3 +45,16 @@ Cadence 启动器启用托管模式。工作台固定使用本地 Pi 和 `cadenc
 ## 来源
 
 软件来源及适用许可证见 `NOTICE` 和 `LICENSE`。社区资源及模板原署名保留。
+## Windows 版本更新
+
+带更新功能的 Windows 版启动后检查 [Cadence Releases](https://github.com/JokerLiu-x/Cadence/releases)。有新版时，用户可先下载，再选择「安装并重启」。已经安装不带更新功能的 1.0.0 的用户需要手动运行新版安装包一次，沿用原安装位置。
+
+在 Windows 的 PowerShell 中打包。每次使用新的正式版本号及新的发版文件夹。
+
+```powershell
+$env:OD_UPDATE_METADATA_URL = 'https://github.com/JokerLiu-x/Cadence/releases/latest/download/metadata.json'
+pnpm tools-pack win build --dir C:/CadenceUpdate --namespace default --to nsis --app-version 1.0.1 --portable --json
+node tools/release/scripts/cadence-windows-assets.ts C:/CadenceUpdate C:/CadenceUpdate/v1.0.1
+```
+
+发布前，在独立测试环境中用上一版创建一个项目并保存设置，通过应用内更新升级，重启后检查两者。然后将该版本目录中的安装包、更新包、校验文件和 `metadata.json` 一起上传到同名 GitHub Release（如 `v1.0.1`）。确认附件上传完整后再将该正式版本设为 Latest。

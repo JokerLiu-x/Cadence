@@ -108,7 +108,7 @@ function createWinPaths(root: string, namespace: string): WinPaths {
     webSidecarPrebundleMetaPath: join(namespaceRoot, "prebundle-meta", "web-sidecar.meta.json"),
     webSidecarPrebundlePath: join(namespaceRoot, "assembled", "app", "prebundled", "web-sidecar.mjs"),
     winIconPath: join(namespaceRoot, "resources", "win", "icon.ico"),
-    unpackedExePath: join(namespaceRoot, "builder", "win-unpacked", "Open Design.exe"),
+    unpackedExePath: join(namespaceRoot, "builder", "win-unpacked", "Cadence.exe"),
     unpackedRoot: join(namespaceRoot, "builder", "win-unpacked"),
   };
 }
@@ -119,7 +119,7 @@ async function writeFakeWinUnpackedApp(root: string, namespace: string, version:
 }> {
   const paths = createWinPaths(root, namespace);
   await mkdir(join(paths.unpackedRoot, "resources"), { recursive: true });
-  await writeFile(join(paths.unpackedRoot, "Open Design.exe"), "fake executable\n", "utf8");
+  await writeFile(paths.unpackedExePath, "fake executable\n", "utf8");
   await writeFile(
     join(paths.unpackedRoot, "resources", "open-design-config.json"),
     `${JSON.stringify({
@@ -156,7 +156,7 @@ async function writeFakeWinUnpackedApp(root: string, namespace: string, version:
       appBuilderOutputRoot: paths.appBuilderOutputRoot,
       cacheEntryPath: null,
       configPath: paths.packagedConfigPath,
-      executablePath: join(paths.unpackedRoot, "Open Design.exe"),
+      executablePath: paths.unpackedExePath,
       source: "namespace",
       unpackedRoot: paths.unpackedRoot,
       version: 1,

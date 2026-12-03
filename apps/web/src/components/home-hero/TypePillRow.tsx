@@ -4,7 +4,8 @@ import { Button } from '@open-design/components';
 import type { HomeHeroChip } from './chips';
 import { HOME_TYPE_ROW_IDS, HOME_TYPE_ROW_MORE_IDS } from './chips';
 import { Icon } from '../Icon';
-import { useT } from '../../i18n';
+import { useI18n } from '../../i18n';
+import { CADENCE_MANAGED } from '../../state/config';
 import { smoothScrollTo } from '../../utils/smoothScrollToTop';
 import styles from './TypePillRow.module.css';
 
@@ -22,7 +23,7 @@ interface Props {
 }
 
 export function TypePillRow({ chips, activeChipId, disabled, labelFor, onPick }: Props) {
-  const t = useT();
+  const { locale, t } = useI18n();
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -177,6 +178,11 @@ export function TypePillRow({ chips, activeChipId, disabled, labelFor, onPick }:
                 : Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
               if (items[next] !== document.activeElement) focusItem(items[next]);
             }}>{moreChips.map((chip) => pill(chip, true))}</div>
+          {CADENCE_MANAGED ? <p className={styles.availability}>
+            {locale.startsWith('zh')
+              ? '独立生图、音视频生成暂未开放。可上传素材用于设计。'
+              : 'Standalone image, video, and audio generation are unavailable. You can upload assets for your design.'}
+          </p> : null}
         </div> : null}
       </div>
     </div>

@@ -13,7 +13,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import type { ConnectorDetail } from '@open-design/contracts';
 import type { OpenDesignHostProjectImportSuccess } from '@open-design/host';
 import { modalOverlay, modalContent } from '../motion';
-import { useT } from '../i18n';
+import { useI18n } from '../i18n';
 import type {
   DesignSystemSummary,
   MediaProviderCredentials,
@@ -89,39 +89,48 @@ function NewProjectModalBody({
   initialTab,
 }: Omit<Props, 'open'>) {
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const createPending = useRef(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
-  const t = useT();
+  const { t, locale } = useI18n();
   const title = t('newproj.titleOther');
+  const zh = locale.startsWith('zh');
+  const fallbackError = zh ? '项目创建失败，请重试。' : 'Could not create project. Please try again.';
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !creating) onClose();
+      if (e.key === 'Escape' && !createPending.current) onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [creating, onClose]);
+  }, [onClose]);
 
   useEffect(() => lockWebModalScroll(), []);
 
   useEffect(() => {
+    const opener = document.activeElement;
     closeRef.current?.focus();
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
   }, []);
 
   async function handleCreate(input: CreateInput & { requestId?: string }) {
-    if (creating) return;
+    if (createPending.current) return;
+    createPending.current = true;
     setCreating(true);
     setCreateError(null);
     try {
       const result = await onCreate(input);
       if (result === false) {
-        setCreateError('Could not create project. Please try again.');
+        setCreateError(fallbackError);
         return;
       }
       onClose();
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'Could not create project. Please try again.');
+      setCreateError(err instanceof Error && err.message.trim() ? err.message : fallbackError);
     } finally {
+      createPending.current = false;
       setCreating(false);
     }
   }
@@ -134,7 +143,7 @@ function NewProjectModalBody({
       aria-label={title}
       data-testid="new-project-modal"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !creating) onClose();
+        if (e.target === e.currentTarget && !createPending.current) onClose();
       }}
       variants={modalOverlay}
       initial="hidden"
@@ -156,8 +165,7 @@ function NewProjectModalBody({
             className="new-project-modal__close"
             onClick={onClose}
             disabled={creating}
-            aria-label="Close"
-            title="Close (Esc)"
+            aria-label={t('common.close')}
           >
             <Icon name="close" size={14} />
           </button>
@@ -186,7 +194,7 @@ function NewProjectModalBody({
           />
           {creating ? (
             <div className="new-project-modal__status" role="status">
-              Creating project…
+              {zh ? '正在创建项目…' : 'Creating project…'}
             </div>
           ) : null}
           {createError ? (

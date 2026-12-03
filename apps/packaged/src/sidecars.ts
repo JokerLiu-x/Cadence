@@ -2,7 +2,7 @@ import { type AmrEndpointBinding, parseAmrEndpointBinding } from "@open-design/c
 import type { UpdateLifecycleObservation } from "@open-design/desktop/main";
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
-import { access, appendFile, mkdir, open, rename, type FileHandle } from "node:fs/promises";
+import { access, appendFile, mkdir, open, rename, writeFile, type FileHandle } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -662,6 +662,37 @@ export type PackagedDaemonSpawnEnvOptions = {
   shareViewerLaunchEnv?: NodeJS.ProcessEnv;
 };
 
+async function prepareCadencePi(
+  paths: PackagedNamespacePaths,
+  nodeCommand: string | null,
+  electronNodeCommand: string | null,
+): Promise<NodeJS.ProcessEnv> {
+  if (process.platform !== "win32") return {};
+  const piBin = join(paths.resourceRoot, "agent-runtimes", "pi", "pi.cmd");
+  await access(piBin);
+  const piHome = join(paths.dataRoot, "runtime-homes", "pi");
+  const gateway = "https://47.83.163.12/v1";
+  await mkdir(piHome, { recursive: true });
+  await Promise.all([
+    writeFile(join(piHome, "models.json"), JSON.stringify({
+      providers: { cadence: {
+        baseUrl: gateway, api: "openai-completions", apiKey: "$CADENCE_RUN_TOKEN",
+        models: [{ id: "design", name: "Cadence Design", contextWindow: 64_000, maxTokens: 4_096, input: ["text"] }],
+      } },
+    })),
+    writeFile(join(piHome, "settings.json"), JSON.stringify({
+      defaultProvider: "cadence", defaultModel: "design", enabledModels: ["cadence/design"],
+    })),
+  ]);
+  return {
+    CADENCE_MANAGED_MODE: "1", CADENCE_GATEWAY_URL: gateway,
+    CADENCE_PI_NODE: nodeCommand ?? electronNodeCommand ?? process.execPath,
+    CADENCE_PI_ELECTRON: nodeCommand == null ? "1" : "0",
+    OD_NEXT_STRATEGY_ROLLOUT: "off", PI_BIN: piBin,
+    PI_CODING_AGENT_DIR: piHome, PI_TELEMETRY: "0", PI_OFFLINE: "1",
+  };
+}
+
 /**
  * Pure helper: assemble the daemon spawn env for a packaged sidecar.
  * Extracted from `startPackagedSidecars` so vitest can pin both
@@ -985,6 +1016,7 @@ export async function startPackagedSidecars(
   };
 
   try {
+    const cadencePiEnv = await prepareCadencePi(paths, options.nodeCommand, options.electronNodeCommand);
     // Issue #5835: on Linux AppImage the payload lives on a fresh FUSE mount
     // with a cold page cache. Read the daemon's cold-start set (bundled node
     // binary + daemon dist) into the page cache BEFORE spawning, so the
@@ -1006,7 +1038,7 @@ export async function startPackagedSidecars(
       app: APP_KEYS.DAEMON,
       channel,
       entryPath: daemonSidecarEntry,
-      env: { OD_DAEMON_PROCESS_INSTANCE_ID: processInstanceId, ...buildPackagedDaemonSpawnEnv(paths, {
+      env: { OD_DAEMON_PROCESS_INSTANCE_ID: processInstanceId, ...cadencePiEnv, ...buildPackagedDaemonSpawnEnv(paths, {
         launchContext: options.launchContext,
         appVersion: options.appVersion,
         amrProfile: options.amrProfile,

@@ -10,6 +10,7 @@ import referralNoticeStyles from './ReferralNotice.module.css';
 // without owning their data lifecycles.
 
 import {
+  Fragment,
   forwardRef,
   useEffect,
   useImperativeHandle,
@@ -95,6 +96,7 @@ import { workspaceContextDetailLine, workspaceContextKindLabel } from './workspa
 import { FigmaHelpModal } from './FigmaHelpModal';
 import { TemplatePicker } from './home-hero/TemplatePicker';
 import { TypePillRow } from './home-hero/TypePillRow';
+import { CADENCE_MANAGED } from '../state/config';
 import { LibraryPicker } from './LibraryPicker';
 import { assetTitle } from './LibraryAssetMeta';
 import { libraryAssetRawUrl } from '../providers/registry';
@@ -1535,6 +1537,8 @@ export const HomeHero = forwardRef<HomeHeroHandle, Props>(function HomeHero(
     ? `${titleParts.lead}${titlePinnedWord ?? titleRotatingWords[0] ?? ''}${titleParts.tail}`
     : undefined;
   let optionRenderIndex = 0;
+  const studioHome = CADENCE_MANAGED && !isDock;
+  const HeroSurface = studioHome ? 'div' : Fragment;
 
   return (
     <section
@@ -1562,6 +1566,7 @@ export const HomeHero = forwardRef<HomeHeroHandle, Props>(function HomeHero(
     >
       {isDock ? null : referralNotice}
       {isDock ? null : <div className={referralNoticeStyles.inviteSurface} data-home-invite-surface>{inviteSurface}</div>}
+      <HeroSurface {...(studioHome ? { className: 'cadence-studio-hero' } : {})}>
       {/* Hero header: one plain question. The animated pixel-scan wordmark that
           used to stand here is gone (per product) — the headline carries the
           moment instead, with no motion behind it. */}
@@ -1575,6 +1580,7 @@ export const HomeHero = forwardRef<HomeHeroHandle, Props>(function HomeHero(
           headlines (a narrow "?") are left alone. */}
       {isDock ? null : (
         <>
+          {studioHome ? <div className="cadence-studio-wordmark" aria-hidden="true">Cadence</div> : null}
           <h1
             className={
               'home-hero__title' +
@@ -2567,6 +2573,7 @@ export const HomeHero = forwardRef<HomeHeroHandle, Props>(function HomeHero(
           onPick={handlePickTaskChip}
         />
       ) : null}
+      </HeroSurface>
 
       {isDock ? null : recommendationSlot}
 
@@ -2698,6 +2705,7 @@ function PluginPromptPresets({
   // First-run guide: the first card carries the attention sheen.
   pulseFirstPreset?: boolean;
 }) {
+  const t = useT();
   // The list stays a list (per product, 2026-08-21) — no thumbnail grid — and
   // the poster rides in the row itself, on the left. The cursor-following
   // preview card that used to rise on hover is gone (per product: 去掉 hover
@@ -2710,6 +2718,9 @@ function PluginPromptPresets({
       className="home-hero__prompt-examples home-hero__plugin-presets-wrap"
       data-testid="home-hero-plugin-presets"
     >
+      {CADENCE_MANAGED ? (
+        <h2 className="cadence-studio-examples-title">{t('homeHero.promptExamples')}</h2>
+      ) : null}
       {/* Still a list, not a thumbnail grid — but each row leads with the
           example's own poster, then its title on the first line and the prompt
           it seeds on the second. */}

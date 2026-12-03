@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { OpenDesignHostUpdaterStatusListener, OpenDesignHostUpdaterStatusSnapshot } from '@open-design/host';
@@ -67,6 +67,41 @@ describe('UpdaterPopup', () => {
     restoreHost = null;
   });
 
+  it('lets Windows users approve the download and then separately approve restart', async () => {
+    const ready = payloadDownloadedStatus({
+      arch: 'x64',
+      platform: 'win32',
+      channel: 'stable',
+      currentVersion: '1.0.1',
+      availableVersion: '1.0.2',
+    });
+    const download = vi.fn(async () => ready);
+    const install = vi.fn(async () => ready);
+    const savePreference = vi.fn();
+    restoreHost = installMockOpenDesignHost({
+      host: {
+        updater: {
+          status: vi.fn(async () => ({ ...ready, state: 'available' as const, downloadPath: undefined })),
+          download,
+          install,
+        },
+      },
+    });
+    render(<UpdaterPopup silentUpdatePreferenceReady onAllowSilentUpdatesChange={savePreference} />);
+
+    const dialog = within(await screen.findByRole('dialog'));
+    expect(download).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+    expect(savePreference).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole('button', { name: 'Download update' }));
+    const restart = await dialog.findByRole('button', { name: 'Install and restart' });
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(install).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('updater-silent-update-checkbox')).toBeNull();
+    fireEvent.click(restart);
+    await waitFor(() => expect(install).toHaveBeenCalledTimes(1));
+  });
+
   it('stays hidden for non-installable updater states', async () => {
     for (const status of [
       idleStatus(),
@@ -128,7 +163,7 @@ describe('UpdaterPopup', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Update ready' });
     expect(dialog).toBeTruthy();
     expect(dialog.className).toBe('updater-popup is-ready');
-    expect(screen.getByText('OpenDesign 1.2.3-beta.4 is ready. OpenDesign will close and open the installer.')).toBeTruthy();
+    expect(screen.getByText('Cadence 1.2.3-beta.4 is ready. Cadence will close and open the installer.')).toBeTruthy();
     expect(screen.getByTestId('updater-silent-update-checkbox')).toBeChecked();
     expect(screen.getByTestId('updater-install-button').textContent).toBe('Install update');
     expect(screen.queryByRole('button', { name: 'Collapse' })).toBeNull();
@@ -156,7 +191,7 @@ describe('UpdaterPopup', () => {
 
     await screen.findByRole('dialog', { name: 'Update ready' });
     expect(
-      screen.getByText('OpenDesign 1.2.3-beta.4 requires a full reinstall. OpenDesign will close and open the installer.'),
+      screen.getByText('Cadence 1.2.3-beta.4 requires a full reinstall. Cadence will close and open the installer.'),
     ).toBeTruthy();
     expect(screen.getByTestId('updater-reinstall-learn-more')).toBeTruthy();
   });
@@ -178,7 +213,7 @@ describe('UpdaterPopup', () => {
 
     await screen.findByRole('dialog', { name: 'Update ready' });
     expect(
-      screen.getByText('OpenDesign 1.2.3-beta.4 requires a full reinstall. OpenDesign will close and open the installer.'),
+      screen.getByText('Cadence 1.2.3-beta.4 requires a full reinstall. Cadence will close and open the installer.'),
     ).toBeTruthy();
     expect(screen.queryByTestId('updater-reinstall-learn-more')).toBeNull();
   });
@@ -202,7 +237,7 @@ describe('UpdaterPopup', () => {
 
     expect(await screen.findByRole('dialog', { name: '更新已就绪' })).toBeTruthy();
     expect(screen.getByTestId('updater-install-button').textContent).toBe('安装更新');
-    expect(screen.getByText('OpenDesign 1.2.3-beta.4 已就绪。OpenDesign 会关闭并打开安装器。')).toBeTruthy();
+    expect(screen.getByText('Cadence 1.2.3-beta.4 已就绪。Cadence 会关闭并打开安装器。')).toBeTruthy();
   });
 
   it('uses install-and-restart copy for payload updates', async () => {
@@ -226,7 +261,7 @@ describe('UpdaterPopup', () => {
 
     expect(await screen.findByRole('dialog', { name: '更新已就绪' })).toBeTruthy();
     expect(screen.getByTestId('updater-install-button').textContent).toBe('安装并重启');
-    expect(screen.getByText('OpenDesign 1.2.3-beta.4 已就绪。OpenDesign 会关闭并自动重启。')).toBeTruthy();
+    expect(screen.getByText('Cadence 1.2.3-beta.4 已就绪。Cadence 会关闭并自动重启。')).toBeTruthy();
   });
 
   it('seeds the default silent-update preference only after a successful daemon GET', async () => {

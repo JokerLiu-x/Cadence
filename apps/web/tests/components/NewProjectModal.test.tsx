@@ -118,12 +118,18 @@ describe('NewProjectModal layout', () => {
     expect(screen.getByTestId('create-project')).toBeTruthy();
   });
 
-  it('keeps the modal open with a waiting state until project creation finishes', async () => {
+  it('ignores a repeat submit and keeps the waiting state until project creation finishes', async () => {
     let resolveCreate!: (value: boolean) => void;
     const onCreate = vi.fn(
-      () => new Promise<boolean>((resolve) => {
-        resolveCreate = resolve;
-      }),
+      () => {
+        if (onCreate.mock.calls.length === 1) {
+          // The second event arrives before React can render the disabled state.
+          fireEvent.click(screen.getByTestId('create-project'));
+        }
+        return new Promise<boolean>((resolve) => {
+          resolveCreate = resolve;
+        });
+      },
     );
     const onClose = vi.fn();
 

@@ -1,6 +1,6 @@
 import { DEFAULT_MODEL_OPTION, execAgentFile, parsePiModels } from './shared.js';
 import type { RuntimeAgentDef } from '../types.js';
-import { CADENCE_MODEL_ID, CADENCE_PROVIDER, cadenceManaged } from '../cadence-managed.js';
+import { CADENCE_MEDIA_UNAVAILABLE, CADENCE_MODEL_ID, CADENCE_PROVIDER, cadenceManaged } from '../cadence-managed.js';
 
 export const piAgentDef = {
     id: 'pi',
@@ -63,7 +63,15 @@ export const piAgentDef = {
     ) => {
       const args = ['--mode', 'rpc'];
       if (cadenceManaged()) {
-        return [...args, '--provider', CADENCE_PROVIDER, '--model', CADENCE_MODEL_ID, '--no-extensions', '--no-mcp'];
+        return [
+          ...args, '--provider', CADENCE_PROVIDER, '--model', CADENCE_MODEL_ID, '--no-extensions', '--no-mcp',
+          '--append-system-prompt', [
+            CADENCE_MEDIA_UNAVAILABLE,
+            'Do not invoke or retry a media generation tool.',
+            'For slide decks and other editable designs, complete the design using available assets, editable shapes, or illustrative SVG when appropriate.',
+            'If the requested deliverable requires a generated photo, clip, or audio file, explain the limitation clearly in the user\'s language.',
+          ].join(' '),
+        ];
       }
       if (options.model && options.model !== 'default') {
         // pi --model accepts patterns ("sonnet", "anthropic/claude-sonnet-4-5",

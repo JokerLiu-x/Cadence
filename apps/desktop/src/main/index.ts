@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { BrowserWindow, Menu, app, dialog, globalShortcut, ipcMain, powerMonitor, shell, type MenuItemConstructorOptions } from "electron";
+import { BrowserWindow, Menu, app, dialog, globalShortcut, ipcMain, net, powerMonitor, shell, type MenuItemConstructorOptions } from "electron";
 import { attachStartupReadyIpc, createStartupTiming, type StartupTiming } from "./startup-timing.js";
 import { beginLaunchMarker } from "./launch-type.js";
 import { startMemorySampler } from "./memory-sampler.js";
@@ -858,6 +858,11 @@ async function runDesktopMainWithTiming(
     },
     {
       openPath: (path) => shell.openPath(path),
+      ...(process.platform === "win32" ? {
+        // The Windows updater should use the same system proxy as the browser.
+        fetch: (input: string | URL | Request, init?: RequestInit) =>
+          net.fetch(input instanceof URL ? input.href : input, { ...init, credentials: "omit" }),
+      } : {}),
       appSessionId: startupTiming.context().app_session_id,
       osVersion: process.getSystemVersion(),
     },
@@ -1223,14 +1228,16 @@ async function runDesktopMainWithTiming(
     backoffMaxMs: updater.config.checkBackoffMaxMs,
     initialDelayMs: updater.config.checkInitialDelayMs,
     intervalMs: updater.config.checkIntervalMs,
-    startupSilentPayloadUpdate: {
-      isEnabled: async () => {
-        const baseUrl = await discoverUpdaterAppConfigBaseUrl();
-        const config = await readAppConfigFromDaemon(baseUrl);
-        return config.allowSilentUpdates === true;
+    ...(updater.config.platform === "win32" ? {} : {
+      startupSilentPayloadUpdate: {
+        isEnabled: async () => {
+          const baseUrl = await discoverUpdaterAppConfigBaseUrl();
+          const config = await readAppConfigFromDaemon(baseUrl);
+          return config.allowSilentUpdates === true;
+        },
+        requestQuit: shutdownAndExit,
       },
-      requestQuit: shutdownAndExit,
-    },
+    }),
   });
   if (updater.shouldAutoCheck()) updateScheduler.start();
 

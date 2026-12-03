@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import type { OpenDesignHostUpdaterStatusSnapshot } from '@open-design/host';
+import { OPEN_DESIGN_HOST_UPDATER_STATES, type OpenDesignHostUpdaterStatusSnapshot } from '@open-design/host';
 
 import { Icon } from './Icon';
 import { popoverIn } from '../motion';
 import { openExternalUrl } from '../providers/registry';
 import {
   deriveUpdaterModel,
+  downloadUpdaterUpdate,
+  isUpdaterDownloadFailure,
   openUpdaterInstaller,
   quitAfterUpdaterInstallerOpen,
   readUpdaterStatus,
@@ -123,6 +125,8 @@ export function UpdaterPopup({
   const [panelOpen, setPanelOpen] = useState(false);
   const [installState, setInstallState] = useState<InstallState>('idle');
   const [installError, setInstallError] = useState<string | null>(null);
+  const [downloadPending, setDownloadPending] = useState(false);
+  const windows = model.status?.platform === 'win32';
   const [allowSilentUpdatesChecked, setAllowSilentUpdatesChecked] = useState(() => allowSilentUpdates ?? true);
   const [silentUpdatesPersistError, setSilentUpdatesPersistError] = useState<string | null>(null);
   const [silentUpdatesPersisting, setSilentUpdatesPersisting] = useState(false);
@@ -153,6 +157,7 @@ export function UpdaterPopup({
   // Bookkeeping uses a ref so a successful parent re-render mid-flight does
   // not cancel clearing `silentUpdatesPersisting`.
   useEffect(() => {
+    if (windows) return;
     if (!panelOpen) return;
     if (!silentUpdatePreferenceReady) return;
     if (allowSilentUpdates !== undefined) return;
@@ -179,6 +184,7 @@ export function UpdaterPopup({
     panelOpen,
     silentUpdatePreferenceReady,
     t,
+    windows,
   ]);
 
   const handleSilentUpdatesChange = useCallback(
@@ -225,13 +231,25 @@ export function UpdaterPopup({
   }, []);
 
   const ready = model.environment === 'desktop' && model.shouldShowControl;
+  const offerDownload = windows && model.canDownload && model.availableVersion != null &&
+    (model.status?.state === OPEN_DESIGN_HOST_UPDATER_STATES.AVAILABLE || isUpdaterDownloadFailure(model.status));
+  const downloading = windows && (downloadPending || model.downloadProgress != null);
+  const downloadStage = offerDownload || downloading;
+  const offeredVersion = useRef<string | null>(null);
+  useEffect(() => {
+    if (!offerDownload || offeredVersion.current === model.availableVersion) return;
+    offeredVersion.current = model.availableVersion;
+    setPanelOpen(true);
+  }, [model.availableVersion, offerDownload]);
   const installBusy = installState === 'opening' || installState === 'handoff' || installState === 'quitting';
   const quitRecoverable = installState === 'recoverable';
   const canStartInstall = ready || installState === 'recoverable';
-  const showControl = ready || installState !== 'idle';
+  const showControl = ready || downloadStage || installState !== 'idle';
   const installFailureText = model.canOpenInstaller ? t('updater.openFailedFallback') : t('updater.failed');
   const controlLabel = quitRecoverable
     ? t('updater.quitButton')
+    : downloading ? t('updater.downloading')
+    : offerDownload ? t('updater.download')
     : model.updateKind === 'payload'
       ? t('updater.installRestart')
       : t('updater.openInstaller');
@@ -305,6 +323,23 @@ export function UpdaterPopup({
     };
   }, [close, panelOpen]);
 
+  const download = async () => {
+    if (actionInFlightRef.current || !offerDownload) return;
+    actionInFlightRef.current = true;
+    setDownloadPending(true);
+    setInstallError(null);
+    try {
+      const result = await downloadUpdaterUpdate({ payload: { source: 'updater-prompt' } });
+      if (result.ok) setModel(result.model);
+      if (!result.ok || !result.model.hasDownloadedInstaller) setInstallError(t('updater.downloadFailedTitle'));
+    } catch {
+      setInstallError(t('updater.downloadFailedTitle'));
+    } finally {
+      actionInFlightRef.current = false;
+      setDownloadPending(false);
+    }
+  };
+
   const installAndQuit = async () => {
     if (actionInFlightRef.current || !canStartInstall) return;
     actionInFlightRef.current = true;
@@ -319,7 +354,7 @@ export function UpdaterPopup({
       ...versionProps,
     });
     try {
-      if (onAllowSilentUpdatesChange != null) {
+      if (!windows && onAllowSilentUpdatesChange != null) {
         try {
           await onAllowSilentUpdatesChange(allowSilentUpdatesChecked);
         } catch {
@@ -439,10 +474,13 @@ export function UpdaterPopup({
           <UpdaterPopupPanel
             allowSilentUpdatesChecked={allowSilentUpdatesChecked}
             channelLabel={channelLabel}
+            downloadStage={downloadStage}
+            downloading={downloading}
             installError={installError}
             installBusy={installBusy}
             model={model}
             quitRecoverable={quitRecoverable}
+            showSilentPreference={!windows}
             silentUpdatesPersistError={silentUpdatesPersistError}
             silentUpdatesPersisting={silentUpdatesPersisting}
             t={t}
@@ -450,6 +488,8 @@ export function UpdaterPopup({
             onInstall={() => {
               if (installState === 'recoverable') {
                 void retryQuit();
+              } else if (offerDownload) {
+                void download();
               } else {
                 void installAndQuit();
               }
@@ -480,10 +520,13 @@ function ReinstallLearnMoreLink({ t, url }: { t: Translator; url: string }) {
 function UpdaterPopupPanel({
   allowSilentUpdatesChecked,
   channelLabel,
+  downloadStage,
+  downloading,
   installError,
   installBusy,
   model,
   quitRecoverable,
+  showSilentPreference,
   silentUpdatesPersistError,
   silentUpdatesPersisting,
   t,
@@ -493,10 +536,13 @@ function UpdaterPopupPanel({
 }: {
   allowSilentUpdatesChecked: boolean;
   channelLabel: string | null;
+  downloadStage: boolean;
+  downloading: boolean;
   installError: string | null;
   installBusy: boolean;
   model: UpdaterModel;
   quitRecoverable: boolean;
+  showSilentPreference: boolean;
   silentUpdatesPersistError: string | null;
   silentUpdatesPersisting: boolean;
   t: Translator;
@@ -504,6 +550,10 @@ function UpdaterPopupPanel({
   onInstall: () => void;
   onSilentUpdatesChange: (allowSilentUpdates: boolean) => void;
 }) {
+  const percent = model.downloadProgress?.percent;
+  const downloadLabel = downloading
+    ? percent == null ? t('updater.downloading') : t('updater.downloadingPercent', { percent })
+    : t('updater.download');
   return (
     <motion.section
       aria-labelledby="updater-popup-title"
@@ -520,10 +570,16 @@ function UpdaterPopupPanel({
           surfaces come from the what's-new document's `imageUrl` (see
           WhatsNewPopup), never from a bundled asset or a hardcoded URL. */}
       <div className="updater-popup__body">
-        <h2 id="updater-popup-title">{quitRecoverable ? t('updater.quitFailedTitle') : t('updater.ready')}</h2>
+        <h2 id="updater-popup-title">
+          {quitRecoverable ? t('updater.quitFailedTitle') : downloadStage ? t('updater.available') : t('updater.ready')}
+        </h2>
         {quitRecoverable && model.updateKind === 'payload'
           ? null
-          : <p>{quitRecoverable ? t('updater.quitFailedBody') : versionText(t, model)}</p>}
+          : <p>{quitRecoverable ? t('updater.quitFailedBody') : downloadStage
+            ? model.availableVersion == null
+              ? t('updater.dialogAvailableGeneric')
+              : t('updater.dialogAvailableVersion', { version: model.availableVersion })
+            : versionText(t, model)}</p>}
         {!quitRecoverable && model.reinstall?.url != null ? (
           <ReinstallLearnMoreLink t={t} url={model.reinstall.url} />
         ) : null}
@@ -535,7 +591,7 @@ function UpdaterPopupPanel({
         ) : null}
       </div>
       <div className="updater-popup__footer">
-        {!quitRecoverable ? <div className="updater-popup__preference">
+        {!quitRecoverable && showSilentPreference ? <div className="updater-popup__preference">
           <label className="updater-popup__checkbox">
             <input
               checked={allowSilentUpdatesChecked}
@@ -559,11 +615,11 @@ function UpdaterPopupPanel({
           <button
             className="updater-popup__button updater-popup__button--primary"
             data-testid="updater-install-button"
-            disabled={installBusy}
+            disabled={installBusy || downloading}
             type="button"
             onClick={onInstall}
           >
-            {quitRecoverable ? t('updater.quitButton') : installActionText(t, model, installBusy)}
+            {quitRecoverable ? t('updater.quitButton') : downloadStage ? downloadLabel : installActionText(t, model, installBusy)}
           </button>
         </div>
       </div>

@@ -50,14 +50,10 @@ describe("desktop BrowserWindow chrome options", () => {
     expect(mainAppWindowOptions()).toContain("...MAC_WINDOW_CHROME");
   });
 
-  test("boots on the inlined pixel-scan wordmark instead of a one-shot clip (OPEND-3202)", () => {
-    // The splash is up before any HTTP origin exists, so the wordmark ships
-    // inlined from splash-pixel-scan.ts; the old <video> clip played once and
-    // froze for the rest of a cold boot.
+  test("embeds the Cadence icon before the web origin is available", () => {
     expect(runtimeSource).toContain('from "./splash-pixel-scan.js"');
-    expect(runtimeSource).toContain("${SPLASH_PIXEL_SCAN_STYLE}");
-    expect(runtimeSource).toContain("${SPLASH_PIXEL_SCAN_MARKUP}");
-    expect(runtimeSource).toContain("${splashPixelScanScript()}");
+    expect(runtimeSource).toContain('icon.resize({ width: 248 }).toDataURL()');
+    expect(runtimeSource).toContain(': SPLASH_PIXEL_SCAN_MARKUP');
     expect(runtimeSource).not.toContain("splash-video");
     expect(runtimeSource).not.toContain("<video");
   });

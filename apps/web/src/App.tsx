@@ -6258,6 +6258,7 @@ function AppInner() {
     <ReferralEntryProvider accountId={isAmrSessionAuthenticated(amrLoginStatus) ? amrLoginStatus?.user?.id ?? amrLoginStatus?.credentialRevision ?? null : null} profile={amrLoginStatus?.profile ?? null}>
       <div
         className={`workspace-shell workspace-shell--${clientType}`}
+        data-cadence-studio={CADENCE_MANAGED ? '' : undefined}
         data-client-type={clientType}
         data-host-platform={hostPlatform}
       >

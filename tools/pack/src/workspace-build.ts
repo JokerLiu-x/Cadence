@@ -41,7 +41,7 @@ export const WORKSPACE_BUILD_COMMANDS = [
       "--filter", "@open-design/packaged^...",
       "--workspace-concurrency=1", "--if-present", "run", "build",
     ],
-    env: ["OD_WEB_OUTPUT_MODE", "OD_WEB_TYPECHECK=external"],
+    env: ["OD_WEB_OUTPUT_MODE", "OD_WEB_TYPECHECK=external", "NEXT_PUBLIC_CADENCE_MANAGED=win"],
   },
   { args: ["--filter", "@open-design/web", "run", "build:sidecar"] },
   { args: ["--filter", "@open-design/packaged", "run", "build"] },
@@ -175,6 +175,7 @@ export async function runWorkspaceBuild(
         NODE_OPTIONS: workspaceBuildNodeOptions(process.env.NODE_OPTIONS),
         OD_WEB_OUTPUT_MODE: config.webOutputMode,
         OD_WEB_TYPECHECK: "external",
+        NEXT_PUBLIC_CADENCE_MANAGED: config.platform === "win" ? "1" : "0",
       },
     );
     await runPnpm([...WORKSPACE_BUILD_COMMANDS[2].args]);

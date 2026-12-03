@@ -12,6 +12,9 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import type { CadenceUsageSnapshot } from '../../../packages/contracts/src/api/cadenceUsage.ts';
 import { flashRates, readUsage, reserveMicros } from '../../../scripts/cadence-meter.ts';
+import { createCustomerLedger } from '../../../scripts/cadence-customers.ts';
+import { createEmailCodes } from '../../../scripts/cadence-email.ts';
+import type { Ledger } from '../../../scripts/cadence-gateway.ts';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
   DatabaseSync: new (path: string) => {
@@ -29,6 +32,70 @@ test('Flash prices and cache counters', () => {
   }), { inputMiss: 23, inputHit: 100, output: 19 });
   assert.equal(readUsage({ usage: { prompt_tokens: 5, prompt_cache_hit_tokens: 10, completion_tokens: 1 } }), undefined);
   assert.ok(reserveMicros({ messages: [{ role: 'user', content: '你好' }] }, 12000) > 96000);
+});
+
+test('QQ mailbox verification is one-use and keeps the same customer and balance on sign-in', async () => {
+  const db = new DatabaseSync(':memory:') as Ledger;
+  const transaction = <T>(fn: () => T) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  try {
+    db.exec('PRAGMA foreign_keys = ON; CREATE TABLE accounts(token_hash TEXT PRIMARY KEY, balance INTEGER);');
+    for (const table of ['request_meter', 'model_tasks', 'requests']) {
+      // Customer reporting statements are prepared as part of gateway startup.
+      db.exec(`CREATE TABLE ${table}(id INTEGER PRIMARY KEY, request_id INTEGER UNIQUE, account TEXT, started_at TEXT, created_at TEXT);`);
+    }
+    const customers = createCustomerLedger(db, transaction);
+    let deliveredCode = '';
+    const email = '123456789@qq.com';
+    const codes = createEmailCodes(db, transaction, randomBytes(32).toString('base64url'), async (to, code) => {
+      assert.equal(to, email);
+      assert.match(code, /^\d{6}$/);
+      deliveredCode = code;
+    });
+    const signIn = customers.signInVerifiedEmail;
+    const ageCode = (id: string, ms: number) => db.prepare('UPDATE cadence_email_codes SET sent_at = ? WHERE id = ?')
+      .run(Date.now() - ms, id);
+    await assert.rejects(codes.send({ email: 'invalid@example.com' }), { status: 400 });
+    const first = await codes.send({ email: '123456789@QQ.COM' });
+    const verify = { email, challenge: first.challenge, emailCode: deliveredCode };
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM cadence_customers').get()?.count, 0);
+    await assert.rejects(codes.send({ email }), { status: 429 });
+    assert.throws(() => codes.verify({ ...verify, email: '123456780@qq.com' }, signIn), { status: 401 });
+    assert.throws(() => codes.verify({ ...verify, emailCode: deliveredCode === '000000' ? '000001' : '000000' }, signIn), { status: 401 });
+    const initial = codes.verify(verify, signIn);
+    assert.throws(() => codes.verify(verify, signIn), { status: 401 });
+    const [voucher] = customers.mintVouchers(100, 1);
+    customers.redeemVoucher(initial.account, { code: voucher });
+    ageCode(first.challenge, 61_000);
+    const second = await codes.send({ email });
+    const login = codes.verify({ email, challenge: second.challenge, emailCode: deliveredCode }, signIn);
+    assert.equal(login.account, initial.account);
+    assert.notEqual(login.token, initial.token);
+    assert.equal(customers.available(login.account), 1_000_000);
+    assert.equal(customers.profile(login.account, true, null).orders.length, 1);
+
+    ageCode(second.challenge, 61_000);
+    const third = await codes.send({ email });
+    ageCode(third.challenge, 601_000);
+    assert.throws(() => codes.verify({ email, challenge: third.challenge, emailCode: deliveredCode }, signIn), { status: 401 });
+    const fourth = await codes.send({ email });
+    const wrongCode = deliveredCode === '000000' ? '000001' : '000000';
+    for (let count = 0; count < 5; count += 1) {
+      assert.throws(() => codes.verify({ email, challenge: fourth.challenge, emailCode: wrongCode }, signIn), { status: 401 });
+    }
+    assert.throws(() => codes.verify({ email, challenge: fourth.challenge, emailCode: deliveredCode }, signIn), { status: 401 });
+  } finally {
+    db.close();
+  }
 });
 
 test('records streaming and ordinary usage, rejects over-budget calls, and isolates accounts', async () => {

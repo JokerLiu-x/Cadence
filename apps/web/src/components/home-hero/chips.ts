@@ -21,6 +21,7 @@
 
 import type { ProjectKind, ProjectMetadata } from '@open-design/contracts';
 import type { DefaultScenarioPluginId } from '@open-design/contracts';
+import { CADENCE_MANAGED } from '../../state/config';
 import type { IconName } from '../Icon';
 import { CREATION_TYPE_ORDER as CREATE_RAIL_ORDER } from '../creation-type-order';
 
@@ -398,7 +399,10 @@ export const HOME_HERO_CHIPS: ReadonlyArray<HomeHeroChip> = [
 ];
 
 export function chipsForGroup(group: ChipGroup): HomeHeroChip[] {
-  return HOME_HERO_CHIPS.filter((c) => c.group === group);
+  return HOME_HERO_CHIPS.filter((chip) =>
+    chip.group === group &&
+    (!CADENCE_MANAGED || chip.action.kind !== 'apply-scenario' || chip.action.pluginId !== 'od-media-generation'),
+  );
 }
 
 // Preserve the existing Home API while sharing its priority with Community.

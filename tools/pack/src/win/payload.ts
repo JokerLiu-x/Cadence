@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
-import { access, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { access, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import {
@@ -22,14 +22,15 @@ import { WIN_PAYLOAD_SEVEN_Z_CREATE_ARGS, resolveWinNsisOverlayRequiredPaths } f
 import type { WinBuiltAppManifest, WinPackTiming, WinPaths } from "./types.js";
 
 const execFileAsync = promisify(execFile);
-const WIN_LAUNCHER_PAYLOAD_BASE_CACHE_VERSION = 2;
-const WIN_LAUNCHER_PAYLOAD_ARCHIVE_CACHE_VERSION = 2;
+const WIN_LAUNCHER_PAYLOAD_BASE_CACHE_VERSION = 3;
+const WIN_LAUNCHER_PAYLOAD_ARCHIVE_CACHE_VERSION = 3;
+const WIN_LAUNCHER_PAYLOAD_EXE = "Open Design.exe";
 
 export type WinLauncherPayloadManifest = {
   channel: string;
   entry: {
     cwd: "payload";
-    executable: "payload/Open Design.exe";
+    executable: `payload/${typeof WIN_LAUNCHER_PAYLOAD_EXE}`;
   };
   namespace: string;
   payloadRoot: "payload";
@@ -47,7 +48,7 @@ export function buildWinLauncherPayloadManifest(input: {
     channel: input.channel,
     entry: {
       cwd: "payload",
-      executable: "payload/Open Design.exe",
+      executable: `payload/${WIN_LAUNCHER_PAYLOAD_EXE}`,
     },
     namespace: input.namespace,
     payloadRoot: "payload",
@@ -124,7 +125,7 @@ export async function buildWinLauncherPayloadArchive(
     await mkdir(join(overlayRoot, "payload", "resources"), { recursive: true });
     await writeFile(join(overlayRoot, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
     if (input.includeExecutable) {
-      await cp(join(builtApp.unpackedRoot, "Open Design.exe"), join(overlayRoot, "payload", "Open Design.exe"));
+      await cp(builtApp.executablePath, join(overlayRoot, "payload", WIN_LAUNCHER_PAYLOAD_EXE));
     }
     await writeFile(
       join(overlayRoot, "payload", "resources", "open-design-config.json"),
@@ -149,6 +150,11 @@ export async function buildWinLauncherPayloadArchive(
     await rm(stageRoot, { force: true, recursive: true });
     await mkdir(payloadRoot, { recursive: true });
     await cp(builtApp.unpackedRoot, payloadRoot, { recursive: true });
+    // The launcher archive keeps its existing entry name across rebrands.
+    const builtExeName = basename(builtApp.executablePath);
+    if (builtExeName !== WIN_LAUNCHER_PAYLOAD_EXE) {
+      await rename(join(payloadRoot, builtExeName), join(payloadRoot, WIN_LAUNCHER_PAYLOAD_EXE));
+    }
     await execFileAsync(winResources.sevenZipExe, ["a", ...WIN_PAYLOAD_SEVEN_Z_CREATE_ARGS, outputPath, ".\\*"], {
       cwd: stageRoot,
       windowsHide: true,
@@ -328,9 +334,9 @@ export async function validateWinLauncherPayloadArchive(input: {
     requirePayloadManifestValue(manifest.platform, "platform", "win32");
     requirePayloadManifestValue(manifest.payloadRoot, "payloadRoot", "payload");
     requirePayloadManifestValue(manifest.entry?.cwd, "entry.cwd", "payload");
-    requirePayloadManifestValue(manifest.entry?.executable, "entry.executable", "payload/Open Design.exe");
+    requirePayloadManifestValue(manifest.entry?.executable, "entry.executable", `payload/${WIN_LAUNCHER_PAYLOAD_EXE}`);
 
-    await stat(join(extractRoot, archiveRelativePath("payload/Open Design.exe")));
+    await stat(join(extractRoot, archiveRelativePath(manifest.entry.executable)));
     await stat(join(extractRoot, archiveRelativePath("payload/resources/open-design-config.json")));
     return { manifest, payloadPath, valid: true };
   } finally {

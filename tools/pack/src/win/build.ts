@@ -102,7 +102,7 @@ export async function packWin(config: ToolPackConfig): Promise<WinPackResult> {
       config,
       paths,
       cache,
-      { bundleAgentRuntimes: true, materialize: config.to !== "dir" },
+      { bundleAgentRuntimes: true, bundleCadencePi: true, materialize: config.to !== "dir" },
       workspaceBuildKey,
     )
   );

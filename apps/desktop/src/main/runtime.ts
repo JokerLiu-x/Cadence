@@ -941,20 +941,18 @@ const MAC_WINDOW_CHROME_CSS = `
   }
 `;
 
-// Light-background startup splash shown while the web runtime boots. It runs the
-// Home hero's pixel-scan wordmark — the same shader, ported to plain WebGL and
-// inlined (logo art included) because the splash is up before any HTTP origin
-// exists (see `splash-pixel-scan.ts`). The sweep LOOPS: boots vary from two
-// seconds to a cold minute, and a clip that plays once leaves the rest of that
-// wait on a frozen frame.
-function createPendingHtml(): string {
+// The startup window owns its artwork before the web runtime has a URL.
+function createPendingHtml(logoDataUrl: string | null): string {
   const start = splashStagePayload("starting");
   const initialPct = Math.max(0, Math.min(100, Math.round((start.step / start.total) * 100)));
+  const logo = logoDataUrl
+    ? `<div class="cadence-boot-logo"><img src="${logoDataUrl}" alt="" width="124" height="124" /><span>Cadence</span></div>`
+    : SPLASH_PIXEL_SCAN_MARKUP;
   return `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>OpenDesign</title>
+    <title>Cadence</title>
     <style>
       html,
       body {
@@ -969,6 +967,15 @@ function createPendingHtml(): string {
         justify-content: center;
       }
 ${SPLASH_PIXEL_SCAN_STYLE}
+      .cadence-boot-logo {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+        color: #503d60;
+        font: 500 38px/1 Georgia, serif;
+        letter-spacing: -0.035em;
+      }
       .boot-stage {
         bottom: 56px;
         color: #7a838a;
@@ -1021,7 +1028,7 @@ ${SPLASH_PIXEL_SCAN_STYLE}
     </style>
   </head>
   <body>
-${SPLASH_PIXEL_SCAN_MARKUP}
+${logo}
     <div class="boot-progress" aria-hidden="true">
       <div class="boot-progress-fill" id="boot-progress-fill" data-pct="${initialPct}" style="width: ${initialPct}%;"></div>
     </div>
@@ -1029,7 +1036,7 @@ ${SPLASH_PIXEL_SCAN_MARKUP}
       <span class="boot-stage-step" id="boot-stage-step">${start.step}/${start.total}</span><span id="boot-stage-text">${start.label}</span><span class="boot-dots" aria-hidden="true"><span class="dot">.</span><span class="dot">.</span><span class="dot">.</span></span>
     </div>
     <script>
-${splashPixelScanScript()}
+${logoDataUrl ? "" : splashPixelScanScript()}
       // Accepts the structured { step, total, label } payload (and tolerates a
       // bare label string for back-compat). The step counter + progress bar give
       // a slow cold boot a sense of how far along it is; the bar only ever grows
@@ -1545,11 +1552,16 @@ export function createSplashWindow(): SplashWindowHandle {
   // page loads is deferred and replayed rather than dropped (see
   // `registerSplashStageTracking`).
   registerSplashStageTracking(splash);
-  void splash.loadURL(createPendingHtml());
+  const icon = nativeImage.createFromPath(resolveDesktopIconPath());
+  const logoDataUrl = icon.isEmpty() ? null : icon.resize({ width: 248 }).toDataURL();
+  void splash.loadURL(createPendingHtml(logoDataUrl));
   return { startedAt, window: splash };
 }
 
 function resolveDesktopIconPath(): string {
+  if (app.isPackaged && process.platform === "win32") {
+    return join(process.resourcesPath, "open-design-web-standalone", "apps", "web", "public", "app-icon.png");
+  }
   return resolve(dirname(fileURLToPath(import.meta.url)), "../../../web/public/app-icon.png");
 }
 

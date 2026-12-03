@@ -9,6 +9,7 @@ export const CADENCE_MODEL_ID = 'design';
 export const CADENCE_MODEL = `${CADENCE_PROVIDER}/${CADENCE_MODEL_ID}`;
 export const CADENCE_ONLY_MESSAGE = 'Cadence requires its managed model service.';
 export const CADENCE_INACTIVE_MESSAGE = 'Cadence generation is unavailable until the Cadence service is activated.';
+export const CADENCE_MEDIA_UNAVAILABLE = 'Standalone image, video and audio generation is unavailable in Cadence. Use supplied assets or create editable design elements.';
 const cadencePaymentErrors = {
   CADENCE_TASK_BUDGET: 'This task reached its model budget. Project files are available. Adjust the budget in Cadence Usage before starting a new task.',
   CADENCE_WALLET_BALANCE: 'The available account balance cannot cover the next model request. Check the balance in Cadence Usage.',
@@ -53,7 +54,7 @@ export function cadenceServiceEndpoint(): string | null {
   return cadenceAccountToken() ? cadenceGatewayEndpoint() : null;
 }
 
-function fetchCadence(path: string, body: Record<string, unknown> | undefined, token: string | undefined, signal?: AbortSignal) {
+function fetchCadence(path: string, body: Record<string, unknown> | undefined, token: string | undefined, signal?: AbortSignal, timeoutMs = 5_000) {
   const endpoint = cadenceGatewayEndpoint();
   if (!endpoint) throw new Error(CADENCE_INACTIVE_MESSAGE);
   return fetch(endpoint.slice(0, -3) + path, {
@@ -64,12 +65,12 @@ function fetchCadence(path: string, body: Record<string, unknown> | undefined, t
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
   });
 }
 
 export function cadenceCustomerRequest(path: string, body?: Record<string, unknown>): Promise<Response> {
-  return fetchCadence('/customer/' + path, body, customerSession);
+  return fetchCadence('/customer/' + path, body, customerSession, undefined, path === 'email-code' ? 12_000 : 5_000);
 }
 
 export function cadenceGatewayRequest(path: string, body?: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
@@ -108,6 +109,9 @@ export function managedAgentPreferences() {
 
 export function registerCadenceProviderRestrictions(app: Express): void {
   if (!cadenceManaged()) return;
+  app.post(['/api/projects/:id/media/generate', '/api/tools/media/generate'], (_req, res) => {
+    sendApiError(res, 403, 'MEDIA_EXECUTION_DISABLED', CADENCE_MEDIA_UNAVAILABLE, { retryable: false });
+  });
   app.use([
     '/api/proxy',
     '/api/provider/models',
@@ -115,8 +119,6 @@ export function registerCadenceProviderRestrictions(app: Express): void {
     '/api/agents/:agentId/oauth-launch',
     '/api/agents/:agentId/companion/install',
     '/api/media/providers',
-    '/api/projects/:id/media/generate',
-    '/api/tools/media/generate',
     '/api/research/search',
     '/api/xai',
     '/api/amr',

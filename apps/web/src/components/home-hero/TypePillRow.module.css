@@ -90,7 +90,38 @@
   scrollbar-width: none;
 }
 .menuList::-webkit-scrollbar { display: none; }
+.availability {
+  margin: 5px 0 0;
+  padding: 9px 7px 2px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
 .row .menuItem { height: 42px; min-height: 42px; border: 0; border-radius: 8px; justify-content: flex-start; padding: 7px 12px; }
+
+:global([data-cadence-studio]) .row {
+  justify-content: flex-start;
+  max-width: var(--home-hero-composer-width);
+  margin: 12px 0 0;
+}
+
+:global([data-cadence-studio]) .row .pill {
+  border-color: var(--cadence-stroke);
+  background: var(--cadence-card);
+  color: var(--cadence-ink);
+}
+
+:global([data-cadence-studio]) .row .pill:not(:disabled):hover,
+:global([data-cadence-studio]) .row .pill[aria-expanded='true'] {
+  border-color: var(--border-strong);
+  background: var(--cadence-paper);
+}
+
+:global([data-cadence-studio]) .row .pill > .icon {
+  color: var(--accent-strong);
+}
+
 @media (max-width: 480px) {
   .row { gap: 6px; }
   .row .pill { padding-inline: 10px; }

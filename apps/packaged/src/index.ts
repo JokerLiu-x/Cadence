@@ -345,9 +345,15 @@ async function main(): Promise<void> {
     platform: process.platform,
   });
   applyPackagedElectronPathOverrides(paths);
-  // The shared beta feed can replace the entire outer with an unbound build.
-  // Use the existing updater gate for this fixed-environment dogfood package.
-  if (activeConfig.amrEndpointBinding) process.env.OD_UPDATE_ENABLED = "0";
+  // A bound build must stay on its fixed service. Windows packages opt in
+  // only with an explicit feed, so Cadence never follows the upstream feed.
+  if (activeConfig.amrEndpointBinding || (process.platform === "win32" && !activeConfig.updateMetadataUrl)) {
+    process.env.OD_UPDATE_ENABLED = "0";
+  }
+  if (process.platform === "win32") {
+    process.env.OD_UPDATE_AUTO_DOWNLOAD ??= "0";
+    process.env.OD_UPDATE_AUTO_OPEN = "0";
+  }
   applyPackagedUpdaterEnv(activeConfig.updateMetadataUrl);
   let pendingDesktopIntent = false;
   let restoreDeferredDesktop: (() => void) | null = null;

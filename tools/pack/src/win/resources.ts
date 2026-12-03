@@ -1,10 +1,13 @@
 // Modified for Cadence.
+import { execFile } from "node:child_process";
 import { cp, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { createCommandInvocation } from "@open-design/platform";
 
 import { hashJson, hashPath, ToolPackCache } from "../cache/index.js";
 import type { ToolPackConfig } from "../config/index.js";
-import { copyBundledResourceTrees, packBundledDshRuntime, winResources } from "../resources/index.js";
+import { copyBundledResourceTrees, packBundledDshRuntime, resourcesRoot, winResources } from "../resources/index.js";
 import {
   copyOptionalVelaCliBinary,
   resolveOptionalVelaCliBinary,
@@ -12,9 +15,14 @@ import {
 } from "../vela-cli.js";
 import type { WinPaths, ResourceTreeCacheMetadata } from "./types.js";
 
-const RESOURCE_TREE_CACHE_SCHEMA_VERSION = 8;
+const RESOURCE_TREE_CACHE_SCHEMA_VERSION = 9;
+const cadencePiSource = join(resourcesRoot, "cadence-pi");
 
-async function createResourceTreeCacheKey(config: ToolPackConfig, workspaceBuildKey: string): Promise<string> {
+async function createResourceTreeCacheKey(
+  config: ToolPackConfig,
+  workspaceBuildKey: string,
+  bundleCadencePi: boolean,
+): Promise<string> {
   const velaCliBin = await resolveOptionalVelaCliBinary({
     requireBundled: config.requireVelaCli,
   });
@@ -25,6 +33,7 @@ async function createResourceTreeCacheKey(config: ToolPackConfig, workspaceBuild
   return hashJson({
     assetsCommunityPets: await hashPath(join(config.workspaceRoot, "assets", "community-pets")),
     assetsFrames: await hashPath(join(config.workspaceRoot, "assets", "frames")),
+    cadencePi: bundleCadencePi ? await hashPath(cadencePiSource) : null,
     craft: await hashPath(join(config.workspaceRoot, "craft")),
     designSystems: await hashPath(join(config.workspaceRoot, "design-systems")),
     designTemplates: await hashPath(join(config.workspaceRoot, "design-templates")),
@@ -57,10 +66,10 @@ export async function prepareResourceTree(
   config: ToolPackConfig,
   paths: WinPaths,
   cache: ToolPackCache,
-  options: { bundleAgentRuntimes?: boolean; materialize: boolean },
+  options: { bundleAgentRuntimes?: boolean; bundleCadencePi?: boolean; materialize: boolean },
   workspaceBuildKey = "workspace-build-not-provided",
 ): Promise<ResourceTreeResult> {
-  const key = await createResourceTreeCacheKey(config, workspaceBuildKey);
+  const key = await createResourceTreeCacheKey(config, workspaceBuildKey, options.bundleCadencePi === true);
   const node = {
     id: "win.resource-tree",
     key,
@@ -77,6 +86,18 @@ export async function prepareResourceTree(
         await packBundledDshRuntime({
           workspaceRoot: config.workspaceRoot,
           resourceRoot,
+        });
+      }
+      if (options.bundleCadencePi) {
+        const piRoot = join(resourceRoot, "agent-runtimes", "pi");
+        await cp(cadencePiSource, piRoot, { recursive: true });
+        const npm = createCommandInvocation({
+          command: process.platform === "win32" ? "npm.cmd" : "npm",
+          args: ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+        });
+        await promisify(execFile)(npm.command, npm.args, {
+          cwd: piRoot,
+          windowsVerbatimArguments: npm.windowsVerbatimArguments,
         });
       }
       await mkdir(join(resourceRoot, "bin"), { recursive: true });

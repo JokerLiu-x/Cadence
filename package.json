@@ -71,5 +71,8 @@
     "ignoredBuiltDependencies": [
       "onnxruntime-node"
     ]
+  },
+  "dependencies": {
+    "nodemailer": "10.6.1"
   }
 }
